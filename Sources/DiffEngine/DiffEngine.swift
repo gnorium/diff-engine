@@ -432,24 +432,9 @@ public enum DiffEngine {
   public static func refine(old: String, new: String, markup: Bool = false) -> (
     old: [DiffSegment], new: [DiffSegment]
   ) {
-    let a = markup ? markupTokens(old) : tokens(old)
-    let b = markup ? markupTokens(new) : tokens(new)
-    var diffs: [(Operation, String)] = []
-    for edit in edits(old: a.map { Array($0.utf8) }, new: b.map { Array($0.utf8) }) {
-      switch edit {
-      case .keep(let i, _): diffs.append((.equal, a[i]))
-      case .delete(let i): diffs.append((.delete, a[i]))
-      case .insert(let j): diffs.append((.insert, b[j]))
-      }
-    }
     var before: [DiffSegment] = []
     var after: [DiffSegment] = []
-    // Markup: each edit put where it is balanced before the cleanup weighs
-    // the equalities between edits, and again after it folds some in.
-    let cleaned =
-      markup
-      ? balancedSlides(cleanupSemantic(balancedSlides(merged(diffs)))) : cleanupSemantic(merged(diffs))
-    for (operation, text) in cleaned {
+    for (operation, text) in operations(old: old, new: new, markup: markup) {
       switch operation {
       case .equal:
         append(.unchanged(text), to: &before)
@@ -461,6 +446,46 @@ public enum DiffEngine {
       }
     }
     return (before, after)
+  }
+
+  /// A run of one text read against another, in reading order: kept,
+  /// taken out, or put in.
+  public enum Run: Sendable {
+    case unchanged(String)
+    case removed(String)
+    case inserted(String)
+  }
+
+  /// Two texts as one continuous text (user, 2026-11-09: "continuous not 3
+  /// units"): every run in reading order, what was taken out where it was
+  /// and what was put in where it is, by the same tokens and cleanup as
+  /// `refine`.
+  public static func runs(old: String, new: String) -> [Run] {
+    operations(old: old, new: new, markup: false).map { operation, text in
+      switch operation {
+      case .equal: return .unchanged(text)
+      case .delete: return .removed(text)
+      case .insert: return .inserted(text)
+      }
+    }
+  }
+
+  /// The cleaned steps from one text to another (`refine`, `runs`).
+  static func operations(old: String, new: String, markup: Bool) -> [(Operation, String)] {
+    let a = markup ? markupTokens(old) : tokens(old)
+    let b = markup ? markupTokens(new) : tokens(new)
+    var diffs: [(Operation, String)] = []
+    for edit in edits(old: a.map { Array($0.utf8) }, new: b.map { Array($0.utf8) }) {
+      switch edit {
+      case .keep(let i, _): diffs.append((.equal, a[i]))
+      case .delete(let i): diffs.append((.delete, a[i]))
+      case .insert(let j): diffs.append((.insert, b[j]))
+      }
+    }
+    // Markup: each edit put where it is balanced before the cleanup weighs
+    // the equalities between edits, and again after it folds some in.
+    return markup
+      ? balancedSlides(cleanupSemantic(balancedSlides(merged(diffs)))) : cleanupSemantic(merged(diffs))
   }
 
   /// One step of a diff as diff-match-patch writes it.
