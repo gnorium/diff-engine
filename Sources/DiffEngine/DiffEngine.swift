@@ -247,7 +247,7 @@ public enum DiffEngine {
   static func pairs(_ removed: [String], _ added: [String], markup: Bool) -> [(Int, Int)] {
     guard !removed.isEmpty, !added.isEmpty else { return [] }
     var anchors: [(Int, Int)] = []
-    if removed.count * added.count <= alignable, removed.count > 1 || added.count > 1 {
+    if removed.count <= alignable / added.count, removed.count > 1 || added.count > 1 {
       let oldBags = removed.map { bag($0, markup: markup) }
       let newBags = added.map { bag($0, markup: markup) }
       let width = added.count + 1
@@ -370,6 +370,7 @@ public enum DiffEngine {
   /// The changed lines with `context` lines either side, in runs: a run ends
   /// where more than twice the context stands unchanged.
   public static func hunks<C: Sendable>(_ lines: [Line<C>], context: Int) -> [[Line<C>]] {
+    let context = max(0, context)
     var shown = [Bool](repeating: false, count: lines.count)
     for (index, line) in lines.enumerated() where line.isChange {
       let from = max(0, index - context)
@@ -567,10 +568,11 @@ public enum DiffEngine {
       case .delete: deleted += text
       case .insert: inserted += text
       case .equal:
+        guard !text.utf8.isEmpty else { continue }
         flush()
         if let last = out.last, last.0 == .equal {
           out[out.count - 1] = (.equal, last.1 + text)
-        } else if !text.isEmpty {
+        } else {
           out.append((.equal, text))
         }
       }
@@ -746,13 +748,13 @@ public enum DiffEngine {
       let newEdit = join(Array(stretch[place..<(place + length)]))
       let newRight = join(Array(stretch[(place + length)...]))
       var replacement: [(Operation, String)] = []
-      if before != nil || !newLeft.isEmpty { replacement.append((.equal, newLeft)) }
+      if !newLeft.utf8.isEmpty { replacement.append((.equal, newLeft)) }
       replacement.append((operation, newEdit))
-      if after != nil || !newRight.isEmpty { replacement.append((.equal, newRight)) }
+      if !newRight.utf8.isEmpty { replacement.append((.equal, newRight)) }
       let from = before == nil ? index : index - 1
       let to = after == nil ? index : index + 1
       diffs.replaceSubrange(from...to, with: replacement)
-      index = from + replacement.count - (after == nil ? 0 : 1)
+      index = from + replacement.count - (!newRight.utf8.isEmpty ? 1 : 0)
     }
     return merged(diffs)
   }
