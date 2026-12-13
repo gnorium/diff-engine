@@ -636,33 +636,108 @@ public enum DiffEngine {
     return out
   }
 
-  /// XML's tokens: each tag, comment or processing instruction whole, from
-  /// its `<` to its `>`; between them, the text's own tokens (`tokens`).
+  /// XML's tokens: each tag, comment, CDATA section, or processing instruction
+  /// whole, from its `<` to its matching terminator (ignoring `>` inside
+  /// quoted attributes, comments, and CDATA); between them, the text's own tokens.
   public static func markupTokens(_ text: String) -> [String] {
+    let bytes = Array(text.utf8)
+    let n = bytes.count
     var out: [String] = []
-    var run = ""
-    var tag = ""
-    var inTag = false
-    for scalar in text.unicodeScalars {
-      if inTag {
-        tag.unicodeScalars.append(scalar)
-        if scalar.value == 0x3E {
-          out.append(tag)
-          tag = ""
-          inTag = false
-        }
-      } else if scalar.value == 0x3C {
-        if !run.isEmpty { out += tokens(run) }
-        run = ""
-        tag.unicodeScalars.append(scalar)
-        inTag = true
-      } else {
-        run.unicodeScalars.append(scalar)
+    var runStart = 0
+    var i = 0
+
+    func flushRun(upTo end: Int) {
+      if end > runStart {
+        let run = String(decoding: bytes[runStart..<end], as: UTF8.self)
+        out += tokens(run)
       }
     }
-    if !run.isEmpty { out += tokens(run) }
-    // A `<` never closed is text.
-    if !tag.isEmpty { out += tokens(tag) }
+
+    while i < n {
+      guard bytes[i] == 0x3C else {  // '<'
+        i += 1
+        continue
+      }
+      flushRun(upTo: i)
+      let tagStart = i
+
+      // XML comment: <!-- ... -->
+      if i + 3 < n && bytes[i + 1] == 0x21 && bytes[i + 2] == 0x2D && bytes[i + 3] == 0x2D {
+        var j = i + 4
+        var closed = false
+        while j + 2 < n {
+          if bytes[j] == 0x2D && bytes[j + 1] == 0x2D && bytes[j + 2] == 0x3E {
+            j += 3
+            closed = true
+            break
+          }
+          j += 1
+        }
+        if closed {
+          out.append(String(decoding: bytes[tagStart..<j], as: UTF8.self))
+          i = j
+          runStart = j
+          continue
+        }
+        // Unterminated comment: emit as text.
+        out += tokens(String(decoding: bytes[tagStart..<n], as: UTF8.self))
+        return out
+      }
+
+      // CDATA section: <![CDATA[ ... ]]>
+      if i + 8 < n && bytes[i + 1] == 0x21 && bytes[i + 2] == 0x5B && bytes[i + 3] == 0x43
+        && bytes[i + 4] == 0x44 && bytes[i + 5] == 0x41 && bytes[i + 6] == 0x54
+        && bytes[i + 7] == 0x41 && bytes[i + 8] == 0x5B
+      {
+        var j = i + 9
+        var closed = false
+        while j + 2 < n {
+          if bytes[j] == 0x5D && bytes[j + 1] == 0x5D && bytes[j + 2] == 0x3E {
+            j += 3
+            closed = true
+            break
+          }
+          j += 1
+        }
+        if closed {
+          out.append(String(decoding: bytes[tagStart..<j], as: UTF8.self))
+          i = j
+          runStart = j
+          continue
+        }
+        out += tokens(String(decoding: bytes[tagStart..<n], as: UTF8.self))
+        return out
+      }
+
+      // Standard tag or processing instruction: respect single/double-quoted attributes.
+      var j = i + 1
+      var quote: UInt8 = 0
+      var closed = false
+      while j < n {
+        let b = bytes[j]
+        if quote != 0 {
+          if b == quote { quote = 0 }
+        } else if b == 0x22 || b == 0x27 {
+          quote = b
+        } else if b == 0x3E {  // '>'
+          j += 1
+          closed = true
+          break
+        }
+        j += 1
+      }
+      if closed {
+        out.append(String(decoding: bytes[tagStart..<j], as: UTF8.self))
+        i = j
+        runStart = j
+      } else {
+        // A `<` never closed is text.
+        out += tokens(String(decoding: bytes[tagStart..<n], as: UTF8.self))
+        return out
+      }
+    }
+
+    flushRun(upTo: n)
     return out
   }
 
