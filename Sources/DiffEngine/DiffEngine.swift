@@ -511,43 +511,52 @@ public enum DiffEngine {
   /// passes shift and split edits by characters, which whole tokens never
   /// need.
   static func cleanupSemantic(_ input: [(Operation, String)]) -> [(Operation, String)] {
-    var diffs = input
+    struct Equality {
+      let index: Int
+      let length: Int
+      let insBefore: Int
+      let delBefore: Int
+    }
+    var stack: [Equality] = []
+    var split = [Bool](repeating: false, count: input.count)
     var changes = false
-    var equalities: [Int] = []
-    var lastEquality: String? = nil
-    var pointer = 0
-    var insertions1 = 0, deletions1 = 0, insertions2 = 0, deletions2 = 0
-    while pointer < diffs.count {
-      if diffs[pointer].0 == .equal {
-        equalities.append(pointer)
-        insertions1 = insertions2
-        deletions1 = deletions2
-        insertions2 = 0
-        deletions2 = 0
-        lastEquality = diffs[pointer].1
+    var curIns = 0
+    var curDel = 0
+
+    for i in 0..<input.count {
+      let (op, text) = input[i]
+      if op == .equal {
+        stack.append(Equality(index: i, length: length(text), insBefore: curIns, delBefore: curDel))
+        curIns = 0
+        curDel = 0
       } else {
-        if diffs[pointer].0 == .insert { insertions2 += length(diffs[pointer].1) } else {
-          deletions2 += length(diffs[pointer].1)
-        }
-        if let equality = lastEquality, length(equality) <= max(insertions1, deletions1),
-          length(equality) <= max(insertions2, deletions2), let at = equalities.last
+        if op == .insert { curIns += length(text) } else { curDel += length(text) }
+        while let top = stack.last,
+          top.length <= max(top.insBefore, top.delBefore),
+          top.length <= max(curIns, curDel)
         {
-          diffs.insert((.delete, equality), at: at)
-          diffs[at + 1] = (.insert, equality)
-          equalities.removeLast()
-          if !equalities.isEmpty { equalities.removeLast() }
-          pointer = equalities.last ?? -1
-          insertions1 = 0
-          deletions1 = 0
-          insertions2 = 0
-          deletions2 = 0
-          lastEquality = nil
+          stack.removeLast()
+          split[top.index] = true
           changes = true
+          curIns += top.insBefore + top.length
+          curDel += top.delBefore + top.length
         }
       }
-      pointer += 1
     }
-    return changes ? merged(diffs) : diffs
+
+    guard changes else { return input }
+    var out: [(Operation, String)] = []
+    out.reserveCapacity(input.count * 2)
+    for i in 0..<input.count {
+      if split[i] {
+        let text = input[i].1
+        out.append((.delete, text))
+        out.append((.insert, text))
+      } else {
+        out.append(input[i])
+      }
+    }
+    return merged(out)
   }
 
   /// diff-match-patch's `cleanupMerge`, for whole tokens: between two
