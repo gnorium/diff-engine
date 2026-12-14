@@ -718,7 +718,29 @@ public enum DiffEngine {
         return out
       }
 
-      // Standard tag or processing instruction: respect single/double-quoted attributes.
+      // XML processing instruction `<?...?>`: ends strictly at `?>`, never at a bare `>`.
+      if i + 1 < n && bytes[i + 1] == 0x3F {
+        var j = i + 2
+        var closed = false
+        while j + 1 < n {
+          if bytes[j] == 0x3F && bytes[j + 1] == 0x3E {
+            j += 2
+            closed = true
+            break
+          }
+          j += 1
+        }
+        if closed {
+          out.append(String(decoding: bytes[tagStart..<j], as: UTF8.self))
+          i = j
+          runStart = j
+          continue
+        }
+        out += tokens(String(decoding: bytes[tagStart..<n], as: UTF8.self))
+        return out
+      }
+
+      // Standard tag: respect single/double-quoted attributes.
       var j = i + 1
       var quote: UInt8 = 0
       var closed = false
@@ -774,9 +796,13 @@ public enum DiffEngine {
   /// Whether a run of tokens is balanced XML: every start tag in it closed
   /// in it, in order, and every end tag in it opened in it.
   static func balanced(_ run: [String]) -> Bool {
+    balanced(run.map(tagKind)[...])
+  }
+
+  static func balanced(_ kinds: ArraySlice<TagKind>) -> Bool {
     var open: [[UInt8]] = []
-    for token in run {
-      switch tagKind(token) {
+    for kind in kinds {
+      switch kind {
       case .start(let name): open.append(name)
       case .end(let name):
         guard let last = open.last, last == name else { return false }
@@ -819,10 +845,13 @@ public enum DiffEngine {
       var highest = left.count
       while highest + length < stretch.count && same(stretch[highest], stretch[highest + length]) { highest += 1 }
       var chosen: Int? = nil
-      var start = lowest
-      while start <= highest && chosen == nil {
-        if balanced(Array(stretch[start..<(start + length)])) { chosen = start }
-        start += 1
+      if highest >= lowest {
+        let kinds = stretch.map(tagKind)
+        var start = lowest
+        while start <= highest && chosen == nil {
+          if balanced(kinds[start..<(start + length)]) { chosen = start }
+          start += 1
+        }
       }
       guard let place = chosen, place != left.count else {
         index += 1
