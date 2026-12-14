@@ -567,20 +567,20 @@ public enum DiffEngine {
     var deleted = ""
     var inserted = ""
     func flush() {
-      if !deleted.isEmpty { out.append((.delete, deleted)) }
-      if !inserted.isEmpty { out.append((.insert, inserted)) }
-      deleted = ""
-      inserted = ""
+      if !deleted.utf8.isEmpty { out.append((.delete, deleted)) }
+      if !inserted.utf8.isEmpty { out.append((.insert, inserted)) }
+      deleted.removeAll(keepingCapacity: true)
+      inserted.removeAll(keepingCapacity: true)
     }
     for (operation, text) in diffs {
       switch operation {
-      case .delete: deleted += text
-      case .insert: inserted += text
+      case .delete: deleted.append(text)
+      case .insert: inserted.append(text)
       case .equal:
         guard !text.utf8.isEmpty else { continue }
         flush()
-        if let last = out.last, last.0 == .equal {
-          out[out.count - 1] = (.equal, last.1 + text)
+        if !out.isEmpty, out[out.count - 1].0 == .equal {
+          out[out.count - 1].1.append(text)
         } else {
           out.append((.equal, text))
         }
@@ -922,24 +922,27 @@ public enum DiffEngine {
 
   static func groups(_ script: [Edit]) -> [Group] {
     var out: [Group] = []
+    var removed: [Int] = []
+    var added: [Int] = []
+    func flushChange() {
+      if !removed.isEmpty || !added.isEmpty {
+        out.append(.change(removed: removed, added: added))
+        removed.removeAll(keepingCapacity: true)
+        added.removeAll(keepingCapacity: true)
+      }
+    }
     for edit in script {
       switch edit {
       case .keep(let i, let j):
+        flushChange()
         out.append(.keep(old: i, new: j))
       case .delete(let i):
-        if case .change(let removed, let added)? = out.last {
-          out[out.count - 1] = .change(removed: removed + [i], added: added)
-        } else {
-          out.append(.change(removed: [i], added: []))
-        }
+        removed.append(i)
       case .insert(let j):
-        if case .change(let removed, let added)? = out.last {
-          out[out.count - 1] = .change(removed: removed, added: added + [j])
-        } else {
-          out.append(.change(removed: [], added: [j]))
-        }
+        added.append(j)
       }
     }
+    flushChange()
     return out
   }
 
@@ -957,15 +960,19 @@ public enum DiffEngine {
   static func append(_ segment: DiffSegment, to segments: inout [DiffSegment]) {
     let text = segment.text
     guard !text.utf8.isEmpty else { return }
-    if let last = segments.last {
+    if !segments.isEmpty {
+      let last = segments.removeLast()
       switch (last, segment) {
-      case (.unchanged(let a), .unchanged):
-        segments[segments.count - 1] = .unchanged(a + text)
+      case (.unchanged(var a), .unchanged):
+        a.append(text)
+        segments.append(.unchanged(a))
         return
-      case (.changed(let a), .changed):
-        segments[segments.count - 1] = .changed(a + text)
+      case (.changed(var a), .changed):
+        a.append(text)
+        segments.append(.changed(a))
         return
-      default: break
+      default:
+        segments.append(last)
       }
     }
     segments.append(segment)
