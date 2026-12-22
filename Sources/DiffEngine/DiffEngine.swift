@@ -371,7 +371,7 @@ public enum DiffEngine {
   /// sorted: what `likeness` counts in common.
   static func bag(_ text: String, markup: Bool) -> [UInt64] {
     var out: [UInt64] = []
-    for token in markup ? markupTokens(text) : tokens(text) where !isSpace(token) {
+    for token in tokens(text) where !isSpace(token) {
       var hash: UInt64 = 0xcbf2_9ce4_8422_2325
       for byte in token.utf8 {
         hash ^= UInt64(byte)
@@ -551,7 +551,8 @@ public enum DiffEngine {
     // Markup: each edit put where it is balanced before the cleanup weighs
     // the equalities between edits, and again after it folds some in.
     return markup
-      ? balancedSlides(cleanupSemantic(balancedSlides(merged(diffs)))) : cleanupSemantic(merged(diffs))
+      ? balancedSlides(cleanupSemantic(merged(refineTagPairs(balancedSlides(merged(diffs))))))
+      : cleanupSemantic(merged(diffs))
   }
 
   /// One step of a diff as diff-match-patch writes it.
@@ -885,6 +886,96 @@ public enum DiffEngine {
     case start([UInt8]), end([UInt8]), other
   }
 
+  /// An opening or self-closing tag's element name, used to pair two tags of
+  /// the same element for granular intra-tag attribute diffing.
+  enum TagForm: Equatable {
+    case start([UInt8]), selfClosing([UInt8])
+  }
+
+  static func tagForm(_ token: String) -> TagForm? {
+    let bytes = Array(token.utf8)
+    guard bytes.count >= 3, bytes[0] == 0x3C, bytes[bytes.count - 1] == 0x3E else { return nil }
+    // `<!…>`, `<?…>`, `</…>`.
+    if bytes[1] == 0x21 || bytes[1] == 0x3F || bytes[1] == 0x2F { return nil }
+    let selfClosing = bytes[bytes.count - 2] == 0x2F
+    let end = selfClosing ? bytes.count - 2 : bytes.count - 1
+    var name: [UInt8] = []
+    for byte in bytes[1..<end] {
+      if byte == 0x20 || byte == 0x09 || byte == 0x0A || byte == 0x0D || byte == 0x2F { break }
+      name.append(byte)
+    }
+    guard !name.isEmpty else { return nil }
+    return selfClosing ? .selfClosing(name) : .start(name)
+  }
+
+  /// Whether `text` ends inside an unclosed `<…` tag (e.g., an intra-tag edit
+  /// produced by `refineTagPairs`), which `balancedSlides` must never slide.
+  static func hasUnclosedTag(_ text: String) -> Bool {
+    for byte in text.utf8.reversed() {
+      if byte == 0x3C { return true }
+      if byte == 0x3E { return false }
+    }
+    return false
+  }
+
+  /// Within adjacent delete+insert markup runs, pairs leading and trailing
+  /// identical tokens or opening/self-closing tags sharing the same element
+  /// name, refining matched tag pairs by their inner tokens so attribute-only
+  /// changes (such as `xml:id`, `facs`, or `points`) highlight only what
+  /// changed rather than the entire tag.
+  static func refineTagPairs(_ input: [(Operation, String)]) -> [(Operation, String)] {
+    var out: [(Operation, String)] = []
+    var i = 0
+    func appendRefined(_ old: String, _ new: String) {
+      if same(old, new) {
+        out.append((.equal, old))
+      } else {
+        out += operations(old: old, new: new, markup: false)
+      }
+    }
+    func pairs(_ old: String, _ new: String) -> Bool {
+      if same(old, new) { return true }
+      guard let a = tagForm(old), let b = tagForm(new) else { return false }
+      return a == b
+    }
+    while i < input.count {
+      if input[i].0 == .delete, i + 1 < input.count, input[i + 1].0 == .insert {
+        let delTokens = markupTokens(input[i].1)
+        let insTokens = markupTokens(input[i + 1].1)
+        var head = 0
+        while head < delTokens.count, head < insTokens.count, pairs(delTokens[head], insTokens[head]) {
+          head += 1
+        }
+        var delTail = delTokens.count
+        var insTail = insTokens.count
+        while delTail > head, insTail > head, pairs(delTokens[delTail - 1], insTokens[insTail - 1]) {
+          delTail -= 1
+          insTail -= 1
+        }
+        if head > 0 || delTail < delTokens.count {
+          for k in 0..<head {
+            appendRefined(delTokens[k], insTokens[k])
+          }
+          if head < delTail {
+            out.append((.delete, join(Array(delTokens[head..<delTail]))))
+          }
+          if head < insTail {
+            out.append((.insert, join(Array(insTokens[head..<insTail]))))
+          }
+          let trailing = delTokens.count - delTail
+          for offset in 0..<trailing {
+            appendRefined(delTokens[delTail + offset], insTokens[insTail + offset])
+          }
+          i += 2
+          continue
+        }
+      }
+      out.append(input[i])
+      i += 1
+    }
+    return out
+  }
+
   static func tagKind(_ token: String) -> TagKind {
     let bytes = Array(token.utf8)
     guard bytes.count >= 3, bytes[0] == 0x3C, bytes[bytes.count - 1] == 0x3E else { return .other }
@@ -937,6 +1028,10 @@ public enum DiffEngine {
       let alone =
         operation != .equal && (before == nil || before!.0 == .equal) && (after == nil || after!.0 == .equal)
       guard alone else {
+        index += 1
+        continue
+      }
+      if let before, hasUnclosedTag(before.1) {
         index += 1
         continue
       }

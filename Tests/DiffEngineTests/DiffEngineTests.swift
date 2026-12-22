@@ -454,11 +454,62 @@ struct DiffEngineTests {
     #expect(marked(pair.new) == "<p>a c</p>")
   }
 
-  @Test func aTagWithAnAttributeAddedIsChangedWhole() {
-    // A tag is one token: its new attribute marks the tag, never part of it.
+  @Test func anAttributeAddedToATagMarksOnlyTheAttribute() {
     let pair = DiffEngine.refine(old: "<hi>x</hi>", new: "<hi rend=\"italic\">x</hi>", markup: true)
-    #expect(marked(pair.old) == "[<hi>]x</hi>")
-    #expect(marked(pair.new) == "[<hi rend=\"italic\">]x</hi>")
+    #expect(marked(pair.old) == "<hi>x</hi>")
+    #expect(marked(pair.new) == "<hi[ rend=\"italic\"]>x</hi>")
+  }
+
+  @Test func zoneAttributeIDChangeIsGranular() {
+    let old = "<zone xml:id=\"p1-wz107\" type=\"word\" points=\"342.89,386.52 373.89,385.63\"/>"
+    let new = "<zone xml:id=\"p39-wz107\" type=\"word\" points=\"342.89,386.52 373.89,385.63\"/>"
+    let pair = DiffEngine.refine(old: old, new: new, markup: true)
+    #expect(marked(pair.old) == "<zone xml:id=\"[p1]-wz107\" type=\"word\" points=\"342.89,386.52 373.89,385.63\"/>")
+    #expect(marked(pair.new) == "<zone xml:id=\"[p39]-wz107\" type=\"word\" points=\"342.89,386.52 373.89,385.63\"/>")
+  }
+
+  @Test func zoneCoordinateChangeIsGranular() {
+    let old = "<zone xml:id=\"p39-wz107\" type=\"word\" points=\"342.89,386.52 373.89,385.63\"/>"
+    let new = "<zone xml:id=\"p39-wz107\" type=\"word\" points=\"342.91,386.52 373.89,385.63\"/>"
+    let pair = DiffEngine.refine(old: old, new: new, markup: true)
+    #expect(marked(pair.old) == "<zone xml:id=\"p39-wz107\" type=\"word\" points=\"342.[89],386.52 373.89,385.63\"/>")
+    #expect(marked(pair.new) == "<zone xml:id=\"p39-wz107\" type=\"word\" points=\"342.[91],386.52 373.89,385.63\"/>")
+  }
+
+  @Test func multipleWordsWithChangedFacsStayGranular() {
+    let old = "<w xml:id=\"w1\" facs=\"#p1-wz1\">a</w> <w xml:id=\"w2\" facs=\"#p1-wz2\">b</w>"
+    let new = "<w xml:id=\"w1\" facs=\"#p39-wz1\">a</w> <w xml:id=\"w2\" facs=\"#p39-wz2\">b</w>"
+    let pair = DiffEngine.refine(old: old, new: new, markup: true)
+    #expect(marked(pair.old) == "<w xml:id=\"w1\" facs=\"#[p1]-wz1\">a</w> <w xml:id=\"w2\" facs=\"#[p1]-wz2\">b</w>")
+    #expect(marked(pair.new) == "<w xml:id=\"w1\" facs=\"#[p39]-wz1\">a</w> <w xml:id=\"w2\" facs=\"#[p39]-wz2\">b</w>")
+  }
+
+  @Test func differentTagNamesStayWhole() {
+    let pair = DiffEngine.refine(old: "<l>hello</l>", new: "<p>hello</p>", markup: true)
+    #expect(marked(pair.old) == "[<l>]hello[</l>]")
+    #expect(marked(pair.new) == "[<p>]hello[</p>]")
+  }
+
+  @Test func zoneLinesWithInsertionPairByTokens() {
+    let old = [
+      "<zone xml:id=\"p39-wz107\" type=\"word\" points=\"342.89,386.52 373.89,385.63\"/>",
+      "<zone xml:id=\"p39-wz108\" type=\"word\" points=\"377.62,390.07 402.45,389.35\"/>",
+    ].joined(separator: "\n")
+    let new = [
+      "<zone xml:id=\"p39-wz106\" type=\"word\" points=\"310.00,386.00 340.00,386.00\"/>",
+      "<zone xml:id=\"p39-wz107\" type=\"word\" points=\"342.91,386.52 373.89,385.63\"/>",
+      "<zone xml:id=\"p39-wz108\" type=\"word\" points=\"377.62,390.07 402.48,389.35\"/>",
+    ].joined(separator: "\n")
+    let lines = DiffEngine.lines(old: old, new: new, markup: true)
+    let inserted = lines.filter { $0.kind == .inserted }
+    let removed = lines.filter { $0.kind == .removed }
+    #expect(removed.count == 2)
+    #expect(inserted.count == 3)
+    #expect(marked(inserted[0].segments) == "[<zone xml:id=\"p39-wz106\" type=\"word\" points=\"310.00,386.00 340.00,386.00\"/>]")
+    #expect(marked(removed[0].segments) == "<zone xml:id=\"p39-wz107\" type=\"word\" points=\"342.[89],386.52 373.89,385.63\"/>")
+    #expect(marked(inserted[1].segments) == "<zone xml:id=\"p39-wz107\" type=\"word\" points=\"342.[91],386.52 373.89,385.63\"/>")
+    #expect(marked(removed[1].segments) == "<zone xml:id=\"p39-wz108\" type=\"word\" points=\"377.62,390.07 402.[45],389.35\"/>")
+    #expect(marked(inserted[2].segments) == "<zone xml:id=\"p39-wz108\" type=\"word\" points=\"377.62,390.07 402.[48],389.35\"/>")
   }
 
   @Test func anInsertionWithNoBalancedPlaceStaysWhereItWas() {
