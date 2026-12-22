@@ -101,12 +101,9 @@ public enum DiffEngine {
 
       var removed = [Bool](repeating: false, count: oldMidCount)
       var inserted = [Bool](repeating: false, count: newMidCount)
-      for change in newIDs.difference(from: oldIDs) {
-        switch change {
-        case .remove(let offset, _, _): removed[offset] = true
-        case .insert(let offset, _, _): inserted[offset] = true
-        }
-      }
+      histogramDiff(
+        oldIDs, 0, oldMidCount, newIDs, 0, newMidCount, idCount: unique.count,
+        removed: &removed, inserted: &inserted)
       var i = 0
       var j = 0
       while i < oldMidCount || j < newMidCount {
@@ -918,14 +915,127 @@ public enum DiffEngine {
     return false
   }
 
-  /// Within adjacent delete+insert markup runs, pairs leading and trailing
-  /// identical tokens or opening/self-closing tags sharing the same element
-  /// name, refining matched tag pairs by their inner tokens so attribute-only
-  /// changes (such as `xml:id`, `facs`, or `points`) highlight only what
-  /// changed rather than the entire tag.
+  /// Histogram diff (JGit / Git `xdiff/xhistogram.c`) over dense interned
+  /// token IDs: trims common prefix/suffix, anchors on the lowest-frequency
+  /// common element (up to `histogramMaxOccurrences`, breaking ties by the
+  /// longest contiguous matching run), and recurses on the sides. Falls back
+  /// to Myers (`CollectionDifference`) when every common line exceeds the
+  /// frequency cap. Pure flat arrays—no hashing, Embedded Swift safe.
+  private static let histogramMaxOccurrences = 64
+
+  private static func histogramDiff(
+    _ oldIDs: [Int], _ a0: Int, _ a1: Int,
+    _ newIDs: [Int], _ b0: Int, _ b1: Int,
+    idCount: Int,
+    removed: inout [Bool],
+    inserted: inout [Bool]
+  ) {
+    var aStart = a0
+    var aEnd = a1
+    var bStart = b0
+    var bEnd = b1
+    while aStart < aEnd && bStart < bEnd && oldIDs[aStart] == newIDs[bStart] {
+      aStart += 1
+      bStart += 1
+    }
+    while aStart < aEnd && bStart < bEnd && oldIDs[aEnd - 1] == newIDs[bEnd - 1] {
+      aEnd -= 1
+      bEnd -= 1
+    }
+    if aStart >= aEnd {
+      for j in bStart..<bEnd { inserted[j] = true }
+      return
+    }
+    if bStart >= bEnd {
+      for i in aStart..<aEnd { removed[i] = true }
+      return
+    }
+    let oldLen = aEnd - aStart
+    // Record per-ID occurrence count and singly-linked position list in `oldIDs[aStart..<aEnd]`.
+    var counts = [Int](repeating: 0, count: idCount)
+    var head = [Int](repeating: -1, count: idCount)
+    var nextPos = [Int](repeating: -1, count: oldLen)
+    for offset in (0..<oldLen).reversed() {
+      let id = oldIDs[aStart + offset]
+      counts[id] += 1
+      nextPos[offset] = head[id]
+      head[id] = aStart + offset
+    }
+    var bestFreq = histogramMaxOccurrences + 1
+    var bestLen = 0
+    var bestA = -1
+    var bestB = -1
+    var j = bStart
+    while j < bEnd {
+      let id = newIDs[j]
+      let freq = counts[id]
+      if freq > 0 && freq <= histogramMaxOccurrences && freq <= bestFreq {
+        var pos = head[id]
+        var nextJ = j + 1
+        while pos >= 0 {
+          var la = pos
+          var lb = j
+          while la > aStart && lb > bStart && oldIDs[la - 1] == newIDs[lb - 1] {
+            la -= 1
+            lb -= 1
+          }
+          var ra = pos + 1
+          var rb = j + 1
+          while ra < aEnd && rb < bEnd && oldIDs[ra] == newIDs[rb] {
+            ra += 1
+            rb += 1
+          }
+          let runLen = ra - la
+          if freq < bestFreq || runLen > bestLen {
+            bestFreq = freq
+            bestLen = runLen
+            bestA = la
+            bestB = lb
+          }
+          if rb > nextJ { nextJ = rb }
+          let nextOffset = pos - aStart
+          pos = nextPos[nextOffset]
+        }
+        j = nextJ
+      } else {
+        j += 1
+      }
+    }
+    if bestLen > 0 {
+      histogramDiff(oldIDs, aStart, bestA, newIDs, bStart, bestB, idCount: idCount, removed: &removed, inserted: &inserted)
+      histogramDiff(
+        oldIDs, bestA + bestLen, aEnd, newIDs, bestB + bestLen, bEnd, idCount: idCount, removed: &removed,
+        inserted: &inserted)
+    } else {
+      let oldSlice = Array(oldIDs[aStart..<aEnd])
+      let newSlice = Array(newIDs[bStart..<bEnd])
+      for change in newSlice.difference(from: oldSlice) {
+        switch change {
+        case .remove(let offset, _, _): removed[aStart + offset] = true
+        case .insert(let offset, _, _): inserted[bStart + offset] = true
+        }
+      }
+    }
+  }
+
+  /// Within adjacent delete+insert markup runs, aligns tokens using `edits`
+  /// over tag-form keys (so identical tokens and same-element opening or
+  /// self-closing tags pair in order even when another tag is inserted or
+  /// removed between them), refining matched tag pairs by their inner tokens
+  /// so attribute-only changes (such as `xml:id`, `facs`, or `points`)
+  /// highlight only what changed rather than the entire tag.
   static func refineTagPairs(_ input: [(Operation, String)]) -> [(Operation, String)] {
     var out: [(Operation, String)] = []
     var i = 0
+    func key(of token: String) -> [UInt8] {
+      if let form = tagForm(token) {
+        switch form {
+        case .start(let name): return [1] + name
+        case .selfClosing(let name): return [2] + name
+        }
+      }
+      return [0] + Array(token.utf8)
+    }
     func appendRefined(_ old: String, _ new: String) {
       if same(old, new) {
         out.append((.equal, old))
@@ -933,39 +1043,45 @@ public enum DiffEngine {
         out += operations(old: old, new: new, markup: false)
       }
     }
-    func pairs(_ old: String, _ new: String) -> Bool {
-      if same(old, new) { return true }
-      guard let a = tagForm(old), let b = tagForm(new) else { return false }
-      return a == b
-    }
     while i < input.count {
       if input[i].0 == .delete, i + 1 < input.count, input[i + 1].0 == .insert {
         let delTokens = markupTokens(input[i].1)
         let insTokens = markupTokens(input[i + 1].1)
-        var head = 0
-        while head < delTokens.count, head < insTokens.count, pairs(delTokens[head], insTokens[head]) {
-          head += 1
+        let delKeys = delTokens.map(key(of:))
+        let insKeys = insTokens.map(key(of:))
+        let script = edits(old: delKeys, new: insKeys)
+        var matchedAny = false
+        for step in script {
+          if case .keep = step {
+            matchedAny = true
+            break
+          }
         }
-        var delTail = delTokens.count
-        var insTail = insTokens.count
-        while delTail > head, insTail > head, pairs(delTokens[delTail - 1], insTokens[insTail - 1]) {
-          delTail -= 1
-          insTail -= 1
-        }
-        if head > 0 || delTail < delTokens.count {
-          for k in 0..<head {
-            appendRefined(delTokens[k], insTokens[k])
+        if matchedAny {
+          var pendingDel: [String] = []
+          var pendingIns: [String] = []
+          func flushPending() {
+            if !pendingDel.isEmpty {
+              out.append((.delete, join(pendingDel)))
+              pendingDel = []
+            }
+            if !pendingIns.isEmpty {
+              out.append((.insert, join(pendingIns)))
+              pendingIns = []
+            }
           }
-          if head < delTail {
-            out.append((.delete, join(Array(delTokens[head..<delTail]))))
+          for step in script {
+            switch step {
+            case .keep(let oldIdx, let newIdx):
+              flushPending()
+              appendRefined(delTokens[oldIdx], insTokens[newIdx])
+            case .delete(let oldIdx):
+              pendingDel.append(delTokens[oldIdx])
+            case .insert(let newIdx):
+              pendingIns.append(insTokens[newIdx])
+            }
           }
-          if head < insTail {
-            out.append((.insert, join(Array(insTokens[head..<insTail]))))
-          }
-          let trailing = delTokens.count - delTail
-          for offset in 0..<trailing {
-            appendRefined(delTokens[delTail + offset], insTokens[insTail + offset])
-          }
+          flushPending()
           i += 2
           continue
         }
