@@ -36,31 +36,99 @@ public enum DiffEngine {
 
   /// The shortest edit script between two sequences of byte strings.
   public static func edits(old: [[UInt8]], new: [[UInt8]]) -> [Edit] {
-    var removed = [Bool](repeating: false, count: old.count)
-    var inserted = [Bool](repeating: false, count: new.count)
-    for change in new.difference(from: old) {
-      switch change {
-      case .remove(let offset, _, _): removed[offset] = true
-      case .insert(let offset, _, _): inserted[offset] = true
+    var prefix = 0
+    let minCount = min(old.count, new.count)
+    while prefix < minCount && old[prefix] == new[prefix] {
+      prefix += 1
+    }
+    var suffix = 0
+    let maxSuffix = min(old.count - prefix, new.count - prefix)
+    while suffix < maxSuffix && old[old.count - 1 - suffix] == new[new.count - 1 - suffix] {
+      suffix += 1
+    }
+    let oldMidCount = old.count - prefix - suffix
+    let newMidCount = new.count - prefix - suffix
+    var script: [Edit] = []
+    script.reserveCapacity(old.count + new.count - prefix - suffix)
+    for i in 0..<prefix {
+      script.append(.keep(old: i, new: i))
+    }
+    if oldMidCount == 0 {
+      for j in 0..<newMidCount {
+        script.append(.insert(new: prefix + j))
+      }
+    } else if newMidCount == 0 {
+      for i in 0..<oldMidCount {
+        script.append(.delete(old: prefix + i))
+      }
+    } else {
+      // Intern middle byte strings into dense Int IDs via a flat open-addressed
+      // hash table so Myers compares integers instead of byte arrays.
+      let total = oldMidCount + newMidCount
+      var capacity = 8
+      while capacity < total * 2 { capacity &*= 2 }
+      let mask = capacity - 1
+      var slots = [Int](repeating: -1, count: capacity)
+      var unique: [[UInt8]] = []
+      unique.reserveCapacity(total)
+      func intern(_ bytes: [UInt8]) -> Int {
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        for byte in bytes {
+          hash ^= UInt64(byte)
+          hash = hash &* 0x0000_0100_0000_01B3
+        }
+        var slot = Int(truncatingIfNeeded: hash) & mask
+        while true {
+          let existing = slots[slot]
+          if existing < 0 {
+            let id = unique.count
+            unique.append(bytes)
+            slots[slot] = id
+            return id
+          }
+          if unique[existing] == bytes {
+            return existing
+          }
+          slot = (slot + 1) & mask
+        }
+      }
+      var oldIDs: [Int] = []
+      oldIDs.reserveCapacity(oldMidCount)
+      for i in 0..<oldMidCount { oldIDs.append(intern(old[prefix + i])) }
+      var newIDs: [Int] = []
+      newIDs.reserveCapacity(newMidCount)
+      for j in 0..<newMidCount { newIDs.append(intern(new[prefix + j])) }
+
+      var removed = [Bool](repeating: false, count: oldMidCount)
+      var inserted = [Bool](repeating: false, count: newMidCount)
+      for change in newIDs.difference(from: oldIDs) {
+        switch change {
+        case .remove(let offset, _, _): removed[offset] = true
+        case .insert(let offset, _, _): inserted[offset] = true
+        }
+      }
+      var i = 0
+      var j = 0
+      while i < oldMidCount || j < newMidCount {
+        if i < oldMidCount && removed[i] {
+          script.append(.delete(old: prefix + i))
+          i += 1
+        } else if j < newMidCount && inserted[j] {
+          script.append(.insert(new: prefix + j))
+          j += 1
+        } else if i < oldMidCount && j < newMidCount {
+          script.append(.keep(old: prefix + i, new: prefix + j))
+          i += 1
+          j += 1
+        } else {
+          break
+        }
       }
     }
-    var script: [Edit] = []
-    var i = 0
-    var j = 0
-    while i < old.count || j < new.count {
-      if i < old.count && removed[i] {
-        script.append(.delete(old: i))
-        i += 1
-      } else if j < new.count && inserted[j] {
-        script.append(.insert(new: j))
-        j += 1
-      } else if i < old.count && j < new.count {
-        script.append(.keep(old: i, new: j))
-        i += 1
-        j += 1
-      } else {
-        break
-      }
+    let oldSuffixStart = old.count - suffix
+    let newSuffixStart = new.count - suffix
+    for k in 0..<suffix {
+      script.append(.keep(old: oldSuffixStart + k, new: newSuffixStart + k))
     }
     return script
   }
@@ -394,18 +462,15 @@ public enum DiffEngine {
   static func splitLines(_ text: String) -> [String] {
     // No text is no lines, not one empty line: a page that had no markup
     // diffs as all added, never with a removed blank first (user, 2026-10-10).
-    if text.utf8.isEmpty { return [] }
+    let bytes = Array(text.utf8)
+    if bytes.isEmpty { return [] }
     var out: [String] = []
-    var current: [UInt8] = []
-    for byte in text.utf8 {
-      if byte == 0x0A {
-        out.append(String(decoding: current, as: UTF8.self))
-        current = []
-      } else {
-        current.append(byte)
-      }
+    var start = 0
+    for i in 0..<bytes.count where bytes[i] == 0x0A {
+      out.append(String(decoding: bytes[start..<i], as: UTF8.self))
+      start = i + 1
     }
-    out.append(String(decoding: current, as: UTF8.self))
+    out.append(String(decoding: bytes[start..<bytes.count], as: UTF8.self))
     return out
   }
 
@@ -623,25 +688,67 @@ public enum DiffEngine {
   /// whole tag, and a dash closed up ("a — b" → "a—b") is a change of the
   /// spaces around it. Read by Unicode scalar (`CharacterClass`).
   public static func tokens(_ text: String) -> [String] {
+    let bytes = Array(text.utf8)
+    let count = bytes.count
+    guard count > 0 else { return [] }
     var out: [String] = []
-    var current = ""
+    var runStart = -1
     var currentClass = CharacterClass.word
-    for scalar in text.unicodeScalars {
-      let kind = CharacterClass(scalar.value)
+    var i = 0
+    while i < count {
+      let b = bytes[i]
+      let kind: CharacterClass
+      let next: Int
+      if b < 0x80 {
+        switch b {
+        case 0x20, 0x09, 0x0A, 0x0D: kind = .space
+        case 0x30...0x39, 0x41...0x5A, 0x61...0x7A, 0x5F: kind = .word
+        case 0x21...0x7E: kind = .punctuation
+        default: kind = .word
+        }
+        next = i + 1
+      } else if b >= 0xC2 && b <= 0xDF && i + 1 < count && (bytes[i + 1] & 0xC0) == 0x80 {
+        let scalar = ((UInt32(b) & 0x1F) << 6) | (UInt32(bytes[i + 1]) & 0x3F)
+        kind = CharacterClass(scalar)
+        next = i + 2
+      } else if b >= 0xE0 && b <= 0xEF && i + 2 < count
+        && (bytes[i + 1] & 0xC0) == 0x80 && (bytes[i + 2] & 0xC0) == 0x80
+      {
+        let scalar =
+          ((UInt32(b) & 0x0F) << 12) | ((UInt32(bytes[i + 1]) & 0x3F) << 6) | (UInt32(bytes[i + 2]) & 0x3F)
+        kind = CharacterClass(scalar)
+        next = i + 3
+      } else if b >= 0xF0 && b <= 0xF4 && i + 3 < count
+        && (bytes[i + 1] & 0xC0) == 0x80 && (bytes[i + 2] & 0xC0) == 0x80 && (bytes[i + 3] & 0xC0) == 0x80
+      {
+        let scalar =
+          ((UInt32(b) & 0x07) << 18) | ((UInt32(bytes[i + 1]) & 0x3F) << 12)
+          | ((UInt32(bytes[i + 2]) & 0x3F) << 6) | (UInt32(bytes[i + 3]) & 0x3F)
+        kind = CharacterClass(scalar)
+        next = i + 4
+      } else {
+        kind = .word
+        next = i + 1
+      }
       if case .punctuation = kind {
-        if !current.isEmpty { out.append(current) }
-        current = ""
-        out.append(String(scalar))
-        continue
+        if runStart >= 0 {
+          out.append(String(decoding: bytes[runStart..<i], as: UTF8.self))
+          runStart = -1
+        }
+        out.append(String(decoding: bytes[i..<next], as: UTF8.self))
+      } else if runStart >= 0 && !kind.continues(currentClass) {
+        out.append(String(decoding: bytes[runStart..<i], as: UTF8.self))
+        runStart = i
+        currentClass = kind
+      } else if runStart < 0 {
+        runStart = i
+        currentClass = kind
       }
-      if !current.isEmpty && !kind.continues(currentClass) {
-        out.append(current)
-        current = ""
-      }
-      current.unicodeScalars.append(scalar)
-      currentClass = kind
+      i = next
     }
-    if !current.isEmpty { out.append(current) }
+    if runStart >= 0 {
+      out.append(String(decoding: bytes[runStart..<count], as: UTF8.self))
+    }
     return out
   }
 
@@ -833,6 +940,17 @@ public enum DiffEngine {
         index += 1
         continue
       }
+      let editUTF8 = diffs[index].1.utf8
+      guard !editUTF8.isEmpty else {
+        index += 1
+        continue
+      }
+      let canLeft = before.map { $0.1.utf8.last == editUTF8.last } ?? false
+      let canRight = after.map { $0.1.utf8.first == editUTF8.first } ?? false
+      guard canLeft || canRight else {
+        index += 1
+        continue
+      }
       let left = before.map { markupTokens($0.1) } ?? []
       let edit = markupTokens(diffs[index].1)
       let right = after.map { markupTokens($0.1) } ?? []
@@ -845,11 +963,13 @@ public enum DiffEngine {
       var highest = left.count
       while highest + length < stretch.count && same(stretch[highest], stretch[highest + length]) { highest += 1 }
       var chosen: Int? = nil
-      if highest >= lowest {
-        let kinds = stretch.map(tagKind)
+      if highest > lowest || (highest == lowest && lowest != left.count) {
+        let sliceStart = lowest
+        let sliceEnd = highest + length
+        let kinds = stretch[sliceStart..<sliceEnd].map(tagKind)
         var start = lowest
         while start <= highest && chosen == nil {
-          if balanced(kinds[start..<(start + length)]) { chosen = start }
+          if balanced(kinds[(start - sliceStart)..<(start - sliceStart + length)]) { chosen = start }
           start += 1
         }
       }
@@ -947,7 +1067,11 @@ public enum DiffEngine {
   }
 
   static func join(_ parts: [String], separator: String = "") -> String {
+    guard !parts.isEmpty else { return "" }
+    var total = separator.utf8.count * (parts.count - 1)
+    for part in parts { total += part.utf8.count }
     var out = ""
+    out.reserveCapacity(total)
     for (index, part) in parts.enumerated() {
       if index > 0 { out += separator }
       out += part
