@@ -194,8 +194,8 @@ public enum DiffEngine {
   public static func lines(old: [RenderedLine], new: [RenderedLine]) -> [Line<RenderedLine>] {
     unified(old, new, keys: (old.map { $0.key }, new.map { $0.key }), text: { $0.text }) { x, y in
       if Array(x.text.utf8) == Array(y.text.utf8) {
-        if x.hasFigure && y.hasFigure { return .region }
-        if x.opensBlock != y.opensBlock && Array(x.bodyKey) == Array(y.bodyKey) { return .breakKind }
+        if x.opensBlock != y.opensBlock && x.bodyKey == y.bodyKey { return .breakKind }
+        if x.hasFigure && y.hasFigure && x.figureGeometryKey != y.figureGeometryKey { return .region }
         return nil
       }
       return note(x.text, y.text)
@@ -438,8 +438,9 @@ public enum DiffEngine {
     let context = max(0, context)
     var shown = [Bool](repeating: false, count: lines.count)
     for (index, line) in lines.enumerated() where line.isChange {
-      let from = max(0, index - context)
-      let to = min(lines.count - 1, index + context)
+      let from = index > context ? index - context : 0
+      let (sum, overflow) = index.addingReportingOverflow(context)
+      let to = overflow ? lines.count - 1 : min(lines.count - 1, sum)
       for k in from...to { shown[k] = true }
     }
     var out: [[Line<C>]] = []
@@ -681,6 +682,33 @@ public enum DiffEngine {
     return number.utf8.split(separator: 0x2E, omittingEmptySubsequences: false).map(Array.init)
   }
 
+  /// Decodes one UTF-8 scalar starting at `i` in `bytes`, returning `nil` for
+  /// an invalid lead or truncated sequence. Pure byte arithmetic, Embedded Swift safe.
+  private static func decodeUTF8Scalar(_ bytes: [UInt8], at i: Int) -> (scalar: UInt32, next: Int)? {
+    let count = bytes.count
+    let b = bytes[i]
+    if b < 0x80 {
+      return (UInt32(b), i + 1)
+    } else if b >= 0xC2 && b <= 0xDF && i + 1 < count && (bytes[i + 1] & 0xC0) == 0x80 {
+      let scalar = ((UInt32(b) & 0x1F) << 6) | (UInt32(bytes[i + 1]) & 0x3F)
+      return (scalar, i + 2)
+    } else if b >= 0xE0 && b <= 0xEF && i + 2 < count
+      && (bytes[i + 1] & 0xC0) == 0x80 && (bytes[i + 2] & 0xC0) == 0x80
+    {
+      let scalar =
+        ((UInt32(b) & 0x0F) << 12) | ((UInt32(bytes[i + 1]) & 0x3F) << 6) | (UInt32(bytes[i + 2]) & 0x3F)
+      return (scalar, i + 3)
+    } else if b >= 0xF0 && b <= 0xF4 && i + 3 < count
+      && (bytes[i + 1] & 0xC0) == 0x80 && (bytes[i + 2] & 0xC0) == 0x80 && (bytes[i + 3] & 0xC0) == 0x80
+    {
+      let scalar =
+        ((UInt32(b) & 0x07) << 18) | ((UInt32(bytes[i + 1]) & 0x3F) << 12)
+        | ((UInt32(bytes[i + 2]) & 0x3F) << 6) | (UInt32(bytes[i + 3]) & 0x3F)
+      return (scalar, i + 4)
+    }
+    return nil
+  }
+
   /// Words, runs of white space, and each punctuation mark on its own—so
   /// a change of one tag's attribute is a change of that value, not of the
   /// whole tag, and a dash closed up ("a — b" → "a—b") is a change of the
@@ -694,36 +722,11 @@ public enum DiffEngine {
     var currentClass = CharacterClass.word
     var i = 0
     while i < count {
-      let b = bytes[i]
       let kind: CharacterClass
       let next: Int
-      if b < 0x80 {
-        switch b {
-        case 0x20, 0x09, 0x0A, 0x0D: kind = .space
-        case 0x30...0x39, 0x41...0x5A, 0x61...0x7A, 0x5F: kind = .word
-        case 0x21...0x7E: kind = .punctuation
-        default: kind = .word
-        }
-        next = i + 1
-      } else if b >= 0xC2 && b <= 0xDF && i + 1 < count && (bytes[i + 1] & 0xC0) == 0x80 {
-        let scalar = ((UInt32(b) & 0x1F) << 6) | (UInt32(bytes[i + 1]) & 0x3F)
-        kind = CharacterClass(scalar)
-        next = i + 2
-      } else if b >= 0xE0 && b <= 0xEF && i + 2 < count
-        && (bytes[i + 1] & 0xC0) == 0x80 && (bytes[i + 2] & 0xC0) == 0x80
-      {
-        let scalar =
-          ((UInt32(b) & 0x0F) << 12) | ((UInt32(bytes[i + 1]) & 0x3F) << 6) | (UInt32(bytes[i + 2]) & 0x3F)
-        kind = CharacterClass(scalar)
-        next = i + 3
-      } else if b >= 0xF0 && b <= 0xF4 && i + 3 < count
-        && (bytes[i + 1] & 0xC0) == 0x80 && (bytes[i + 2] & 0xC0) == 0x80 && (bytes[i + 3] & 0xC0) == 0x80
-      {
-        let scalar =
-          ((UInt32(b) & 0x07) << 18) | ((UInt32(bytes[i + 1]) & 0x3F) << 12)
-          | ((UInt32(bytes[i + 2]) & 0x3F) << 6) | (UInt32(bytes[i + 3]) & 0x3F)
-        kind = CharacterClass(scalar)
-        next = i + 4
+      if let decoded = decodeUTF8Scalar(bytes, at: i) {
+        kind = CharacterClass(decoded.scalar)
+        next = decoded.next
       } else {
         kind = .word
         next = i + 1
@@ -918,101 +921,131 @@ public enum DiffEngine {
   /// Histogram diff (JGit / Git `xdiff/xhistogram.c`) over dense interned
   /// token IDs: trims common prefix/suffix, anchors on the lowest-frequency
   /// common element (up to `histogramMaxOccurrences`, breaking ties by the
-  /// longest contiguous matching run), and recurses on the sides. Falls back
-  /// to Myers (`CollectionDifference`) when every common line exceeds the
-  /// frequency cap. Pure flat arrays—no hashing, Embedded Swift safe.
+  /// longest contiguous matching run), and subdivides iteratively using an
+  /// explicit worklist (pushing the larger partition first so stack depth is
+  /// O(log N) and call-stack depth is O(1) for WASM safety). Reuses occurrence
+  /// buffers across partitions, resetting only touched IDs in O(oldLen).
+  /// Falls back to Myers (`CollectionDifference`) when every common line
+  /// exceeds the frequency cap. Pure flat arrays—no hashing, Embedded Swift safe.
   private static let histogramMaxOccurrences = 64
 
   private static func histogramDiff(
-    _ oldIDs: [Int], _ a0: Int, _ a1: Int,
-    _ newIDs: [Int], _ b0: Int, _ b1: Int,
+    _ oldIDs: [Int], _ initialA0: Int, _ initialA1: Int,
+    _ newIDs: [Int], _ initialB0: Int, _ initialB1: Int,
     idCount: Int,
     removed: inout [Bool],
     inserted: inout [Bool]
   ) {
-    var aStart = a0
-    var aEnd = a1
-    var bStart = b0
-    var bEnd = b1
-    while aStart < aEnd && bStart < bEnd && oldIDs[aStart] == newIDs[bStart] {
-      aStart += 1
-      bStart += 1
-    }
-    while aStart < aEnd && bStart < bEnd && oldIDs[aEnd - 1] == newIDs[bEnd - 1] {
-      aEnd -= 1
-      bEnd -= 1
-    }
-    if aStart >= aEnd {
-      for j in bStart..<bEnd { inserted[j] = true }
-      return
-    }
-    if bStart >= bEnd {
-      for i in aStart..<aEnd { removed[i] = true }
-      return
-    }
-    let oldLen = aEnd - aStart
-    // Record per-ID occurrence count and singly-linked position list in `oldIDs[aStart..<aEnd]`.
     var counts = [Int](repeating: 0, count: idCount)
     var head = [Int](repeating: -1, count: idCount)
-    var nextPos = [Int](repeating: -1, count: oldLen)
-    for offset in (0..<oldLen).reversed() {
-      let id = oldIDs[aStart + offset]
-      counts[id] += 1
-      nextPos[offset] = head[id]
-      head[id] = aStart + offset
-    }
-    var bestFreq = histogramMaxOccurrences + 1
-    var bestLen = 0
-    var bestA = -1
-    var bestB = -1
-    var j = bStart
-    while j < bEnd {
-      let id = newIDs[j]
-      let freq = counts[id]
-      if freq > 0 && freq <= histogramMaxOccurrences && freq <= bestFreq {
-        var pos = head[id]
-        var nextJ = j + 1
-        while pos >= 0 {
-          var la = pos
-          var lb = j
-          while la > aStart && lb > bStart && oldIDs[la - 1] == newIDs[lb - 1] {
-            la -= 1
-            lb -= 1
-          }
-          var ra = pos + 1
-          var rb = j + 1
-          while ra < aEnd && rb < bEnd && oldIDs[ra] == newIDs[rb] {
-            ra += 1
-            rb += 1
-          }
-          let runLen = ra - la
-          if freq < bestFreq || runLen > bestLen {
-            bestFreq = freq
-            bestLen = runLen
-            bestA = la
-            bestB = lb
-          }
-          if rb > nextJ { nextJ = rb }
-          let nextOffset = pos - aStart
-          pos = nextPos[nextOffset]
-        }
-        j = nextJ
-      } else {
-        j += 1
+    var nextPos = [Int](repeating: -1, count: oldIDs.count)
+    var stack: [(a0: Int, a1: Int, b0: Int, b1: Int)] = [(initialA0, initialA1, initialB0, initialB1)]
+
+    while let range = stack.popLast() {
+      var aStart = range.a0
+      var aEnd = range.a1
+      var bStart = range.b0
+      var bEnd = range.b1
+      while aStart < aEnd && bStart < bEnd && oldIDs[aStart] == newIDs[bStart] {
+        aStart += 1
+        bStart += 1
       }
-    }
-    if bestLen > 0 {
-      histogramDiff(oldIDs, aStart, bestA, newIDs, bStart, bestB, idCount: idCount, removed: &removed, inserted: &inserted)
-      histogramDiff(
-        oldIDs, bestA + bestLen, aEnd, newIDs, bestB + bestLen, bEnd, idCount: idCount, removed: &removed,
-        inserted: &inserted)
-    } else {
-      let oldSlice = Array(oldIDs[aStart..<aEnd])
-      let newSlice = Array(newIDs[bStart..<bEnd])
-      for change in newSlice.difference(from: oldSlice) {
-        switch change {
-        case .remove(let offset, _, _): removed[aStart + offset] = true
-        case .insert(let offset, _, _): inserted[bStart + offset] = true
+      while aStart < aEnd && bStart < bEnd && oldIDs[aEnd - 1] == newIDs[bEnd - 1] {
+        aEnd -= 1
+        bEnd -= 1
+      }
+      if aStart >= aEnd {
+        for j in bStart..<bEnd { inserted[j] = true }
+        continue
+      }
+      if bStart >= bEnd {
+        for i in aStart..<aEnd { removed[i] = true }
+        continue
+      }
+      // Record per-ID occurrence count and singly-linked position list in `oldIDs[aStart..<aEnd]`.
+      for i in stride(from: aEnd - 1, through: aStart, by: -1) {
+        let id = oldIDs[i]
+        counts[id] += 1
+        nextPos[i] = head[id]
+        head[id] = i
+      }
+      var bestFreq = histogramMaxOccurrences + 1
+      var bestLen = 0
+      var bestA = -1
+      var bestB = -1
+      var j = bStart
+      while j < bEnd {
+        let id = newIDs[j]
+        let freq = counts[id]
+        if freq > 0 && freq <= histogramMaxOccurrences && freq <= bestFreq {
+          var pos = head[id]
+          var nextJ = j + 1
+          while pos >= 0 {
+            var la = pos
+            var lb = j
+            var minFreq = freq
+            while la > aStart && lb > bStart && oldIDs[la - 1] == newIDs[lb - 1] {
+              la -= 1
+              lb -= 1
+              let f = counts[oldIDs[la]]
+              if f < minFreq { minFreq = f }
+            }
+            var ra = pos + 1
+            var rb = j + 1
+            while ra < aEnd && rb < bEnd && oldIDs[ra] == newIDs[rb] {
+              let f = counts[oldIDs[ra]]
+              if f < minFreq { minFreq = f }
+              ra += 1
+              rb += 1
+            }
+            let runLen = ra - la
+            if minFreq < bestFreq || (minFreq == bestFreq && runLen > bestLen) {
+              bestFreq = minFreq
+              bestLen = runLen
+              bestA = la
+              bestB = lb
+            }
+            if rb > nextJ { nextJ = rb }
+            pos = nextPos[pos]
+          }
+          j = nextJ
+        } else {
+          j += 1
+        }
+      }
+      // Reset only touched IDs so buffer clearing stays O(aEnd - aStart).
+      for i in aStart..<aEnd {
+        let id = oldIDs[i]
+        counts[id] = 0
+        head[id] = -1
+      }
+      if bestLen > 0 {
+        let leftA0 = aStart
+        let leftA1 = bestA
+        let leftB0 = bStart
+        let leftB1 = bestB
+        let rightA0 = bestA + bestLen
+        let rightA1 = aEnd
+        let rightB0 = bestB + bestLen
+        let rightB1 = bEnd
+        let leftSize = (leftA1 - leftA0) + (leftB1 - leftB0)
+        let rightSize = (rightA1 - rightA0) + (rightB1 - rightB0)
+        // Push the larger subproblem first so stack depth stays O(log N).
+        if leftSize >= rightSize {
+          if leftSize > 0 { stack.append((leftA0, leftA1, leftB0, leftB1)) }
+          if rightSize > 0 { stack.append((rightA0, rightA1, rightB0, rightB1)) }
+        } else {
+          if rightSize > 0 { stack.append((rightA0, rightA1, rightB0, rightB1)) }
+          if leftSize > 0 { stack.append((leftA0, leftA1, leftB0, leftB1)) }
+        }
+      } else {
+        let oldSlice = Array(oldIDs[aStart..<aEnd])
+        let newSlice = Array(newIDs[bStart..<bEnd])
+        for change in newSlice.difference(from: oldSlice) {
+          switch change {
+          case .remove(let offset, _, _): removed[aStart + offset] = true
+          case .insert(let offset, _, _): inserted[bStart + offset] = true
+          }
         }
       }
     }
@@ -1205,24 +1238,26 @@ public enum DiffEngine {
 
   /// What a character is to the tokenizer, by the Unicode blocks that hold
   /// it—no Unicode tables, which Embedded Swift does not carry: white space
-  /// (ASCII's, and the General Punctuation and CJK spaces); punctuation
-  /// (ASCII's, Latin-1's, the General Punctuation, Supplemental
-  /// Punctuation, CJK Symbols and Punctuation, and the mathematical white
-  /// brackets ⟦⟧ blocks); every other character a word's.
+  /// (ASCII's, NBSP/NEL, Ogham space, General Punctuation and CJK spaces);
+  /// punctuation (ASCII's, Latin-1's, the General Punctuation, Supplemental
+  /// Punctuation, CJK Symbols and Punctuation, minus/small/fullwidth dashes,
+  /// and the mathematical white brackets ⟦⟧ blocks); every other character a word's.
   enum CharacterClass {
     case space, word, punctuation
 
     init(_ value: UInt32) {
       switch value {
-      case 0x20, 0x09, 0x0A, 0x0D, 0x2000...0x200A, 0x202F, 0x205F, 0x3000: self = .space
+      case 0x20, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x85, 0xA0, 0x1680, 0x2000...0x200A, 0x2028, 0x2029,
+        0x202F, 0x205F, 0x3000:
+        self = .space
       // Letters, digits, the underscore.
       case 0x30...0x39, 0x41...0x5A, 0x61...0x7A, 0x5F: self = .word
       case 0x21...0x7E: self = .punctuation
       // Latin-1: ¡ « » ¿ § ¶ · and the rest of its punctuation and signs.
       case 0xA1, 0xA7, 0xAB, 0xB6, 0xB7, 0xBB, 0xBF, 0xD7, 0xF7: self = .punctuation
       // General Punctuation (dashes, quotes, ellipsis, primes…), its
-      // format characters (zero-width joiners) aside.
-      case 0x2010...0x2027, 0x2030...0x205E: self = .punctuation
+      // format characters (zero-width joiners) aside, plus minus & dash variants.
+      case 0x2010...0x2027, 0x2030...0x205E, 0x2212, 0xFE58, 0xFE63, 0xFF0D: self = .punctuation
       case 0x2E00...0x2E7F, 0x3001...0x3003, 0x3008...0x3011, 0x3014...0x301F, 0x27E6...0x27EF: self = .punctuation
       default: self = .word
       }
@@ -1384,6 +1419,21 @@ public enum DiffEngine {
       }
     }
 
+    /// Byte-exact encoding of every `.figure` token's geometry (`style`),
+    /// compared to verify whether figure regions actually changed.
+    var figureGeometryKey: [UInt8] {
+      var bytes: [UInt8] = []
+      for token in tokens {
+        guard case .figure = token.kind else { continue }
+        for (index, name) in token.style.enumerated() {
+          if index > 0 { bytes.append(0x1E) }
+          bytes.append(contentsOf: name.utf8)
+        }
+        bytes.append(0x1D)
+      }
+      return bytes
+    }
+
     var bodyKey: [UInt8] {
       var bytes = Array(role.utf8)
       bytes.append(0x1C)
@@ -1414,18 +1464,31 @@ public enum DiffEngine {
       case 0x2D, 0x2010...0x2015, 0x2212, 0xFE58, 0xFE63, 0xFF0D: return 0x2D
       case 0x27, 0x2018, 0x2019, 0x201B, 0x02BC, 0x2032: return 0x27
       case 0x22, 0x201C, 0x201D, 0x201F, 0x2033: return 0x22
-      case 0x20, 0xA0, 0x2000...0x200A, 0x202F, 0x205F, 0x3000: return 0x20
+      case 0x20, 0xA0, 0x1680, 0x2000...0x200A, 0x202F, 0x205F, 0x3000: return 0x20
       default: return scalar.value
       }
     }
   }
 
   static func withoutSpaces(_ text: String) -> [UInt8] {
-    text.utf8.filter { byte in
-      switch byte {
-      case 0x20, 0x09, 0x0A, 0x0D: return false
-      default: return true
+    let bytes = Array(text.utf8)
+    let count = bytes.count
+    var out: [UInt8] = []
+    out.reserveCapacity(count)
+    var i = 0
+    while i < count {
+      if let decoded = decodeUTF8Scalar(bytes, at: i) {
+        if case .space = CharacterClass(decoded.scalar) {
+          i = decoded.next
+          continue
+        }
+        out.append(contentsOf: bytes[i..<decoded.next])
+        i = decoded.next
+      } else {
+        out.append(bytes[i])
+        i += 1
       }
     }
+    return out
   }
 }

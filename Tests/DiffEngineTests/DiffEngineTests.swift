@@ -332,8 +332,8 @@ struct DiffEngineTests {
     let pair = DiffEngine.refine(
       old: "white, gray, red, orange, yellow, green",
       new: "pink, red, orange, brown, yellow, olive, yellow-green, green")
-    #expect(marked(pair.old) == "[white, gray], red, orange[, yellow], green")
-    #expect(marked(pair.new) == "[pink], red, orange[, brown, yellow, olive, yellow-green], green")
+    #expect(marked(pair.old) == "[white, gray], red, orange, [yellow], green")
+    #expect(marked(pair.new) == "[pink], red, orange, [brown, yellow, olive, yellow-green], green")
   }
 
   @Test func attributeValueChangeIsInsideTheTag() {
@@ -539,6 +539,106 @@ struct DiffEngineTests {
     // Without `markup`, a tag's attribute value is its own token, as before.
     let pair = DiffEngine.refine(old: "<hi rend=\"a\">x</hi>", new: "<hi rend=\"b\">x</hi>")
     #expect(marked(pair.new) == "<hi rend=\"[b]\">x</hi>")
+  }
+
+  // MARK: - Hardening & edge cases
+
+  @Test func histogramDiffHandlesLargeAlternatingSequenceIteratively() {
+    let pairs = 4_000
+    var old: [[UInt8]] = []
+    var new: [[UInt8]] = []
+    old.reserveCapacity(pairs * 2)
+    new.reserveCapacity(pairs * 2)
+    for i in 0..<pairs {
+      old.append(Array("old-\(i)".utf8))
+      old.append(Array("shared-\(i)".utf8))
+      new.append(Array("new-\(i)".utf8))
+      new.append(Array("shared-\(i)".utf8))
+    }
+    let script = DiffEngine.edits(old: old, new: new)
+    var kept = 0
+    var deleted = 0
+    var inserted = 0
+    for step in script {
+      switch step {
+      case .keep(let o, let n):
+        #expect(old[o] == new[n])
+        kept += 1
+      case .delete: deleted += 1
+      case .insert: inserted += 1
+      }
+    }
+    #expect(kept == pairs)
+    #expect(deleted == pairs)
+    #expect(inserted == pairs)
+  }
+
+  @Test func hunksGuardContextOverflow() {
+    let lines = DiffEngine.lines(old: "a\nb\nc\nd", new: "a\nB\nc\nd")
+    let full = DiffEngine.hunks(lines, context: Int.max)
+    #expect(full.count == 1)
+    #expect(full[0].count == lines.count)
+    let minimal = DiffEngine.hunks(lines, context: Int.min)
+    #expect(minimal.count == 1)
+    #expect(minimal[0].allSatisfy { $0.isChange })
+  }
+
+  @Test func unicodeScalarsClassifyEmDashThinSpaceAndNBSPConsistently() {
+    #expect(DiffEngine.tokens("a\u{00A0}b") == ["a", "\u{00A0}", "b"])
+    #expect(DiffEngine.tokens("a\u{2009}\u{2014}\u{00A0}b") == ["a", "\u{2009}", "\u{2014}", "\u{00A0}", "b"])
+    #expect(DiffEngine.isSpace("\u{00A0}"))
+    #expect(DiffEngine.isSpace("\u{2009}"))
+    #expect(!DiffEngine.isSpace("\u{2014}"))
+
+    // Em-dash is punctuation, thin space and NBSP are space—none are word scalars.
+    if case .punctuation = DiffEngine.CharacterClass(0x2014) {} else {
+      Issue.record("expected em-dash to classify as punctuation")
+    }
+    if case .space = DiffEngine.CharacterClass(0x2009) {} else {
+      Issue.record("expected thin space to classify as space")
+    }
+    if case .space = DiffEngine.CharacterClass(0x00A0) {} else {
+      Issue.record("expected NBSP to classify as space")
+    }
+
+    #expect(DiffEngine.withoutSpaces("a\u{00A0}b") == DiffEngine.withoutSpaces("ab"))
+    #expect(DiffEngine.withoutSpaces("a\u{2009}b") == DiffEngine.withoutSpaces("ab"))
+
+    let nbspLines = DiffEngine.lines(old: "of\u{00A0}N", new: "of N")
+    #expect(marked(nbspLines[0].segments) == "of[\u{00A0}]N")
+    #expect(marked(nbspLines[1].segments) == "of[ ]N")
+    guard case .spacing? = nbspLines[0].note else {
+      Issue.record("expected spacing note for NBSP vs ASCII space")
+      return
+    }
+  }
+
+  @Test func figureLineBreakKindOrFormattingChangeDoesNotFalselyReportRegion() {
+    // Only `opensBlock` changed on a line with an unchanged figure: `.breakKind`, not `.region`.
+    let figToken = DiffEngine.Token(kind: .figure, text: "Device", style: ["region 1,1,2,2"])
+    let breakDiff = DiffEngine.lines(
+      old: [DiffEngine.RenderedLine(tokens: [figToken], opensBlock: true)],
+      new: [DiffEngine.RenderedLine(tokens: [figToken], opensBlock: false)])
+    guard case .breakKind? = breakDiff[0].note else {
+      Issue.record("expected .breakKind, got \(String(describing: breakDiff[0].note))")
+      return
+    }
+
+    // Text style changed alongside an unchanged figure: `nil`, not `.region`.
+    let styleDiff = DiffEngine.lines(
+      old: [DiffEngine.RenderedLine(tokens: [figToken, .init(text: " cap")])],
+      new: [DiffEngine.RenderedLine(tokens: [figToken, .init(text: " cap", style: ["italic"])])])
+    #expect(styleDiff[0].note == nil)
+
+    // Actual figure geometry change still reports `.region`.
+    let movedToken = DiffEngine.Token(kind: .figure, text: "Device", style: ["region 1,1,3,2"])
+    let movedDiff = DiffEngine.lines(
+      old: [DiffEngine.RenderedLine(tokens: [figToken])],
+      new: [DiffEngine.RenderedLine(tokens: [movedToken])])
+    guard case .region? = movedDiff[0].note else {
+      Issue.record("expected .region for changed figure geometry")
+      return
+    }
   }
 }
 
