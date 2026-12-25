@@ -17,9 +17,10 @@
 /// Everything is compared byte for byte, never by Unicode equivalence. A
 /// precomposed é and an e followed by a combining accent are different
 /// characters in a diplomatic transcription, and a diff that normalized them
-/// would hide exactly the change a reader came to see. It also keeps the
-/// engine free of the Unicode tables Embedded Swift does not carry, so the
-/// same code runs on the server and in the browser.
+/// would hide exactly the change a reader came to see. Pinned Unicode 16.0.0
+/// integer tables in `UnicodeTables` keep the engine free of the stdlib
+/// Unicode normalization tables Embedded Swift does not carry, so the same
+/// code runs on the server and in the browser.
 ///
 /// Pure Swift, no dependencies: macOS, iOS, Linux and WebAssembly.
 public enum DiffEngine {
@@ -853,7 +854,13 @@ public enum DiffEngine {
         prevWasPrepend = false
         riCount = 0
         if extPictState == 2 { extPictState = 0 }
-        if incbState != 0 && isIndicConjunctLinker(s) { incbState = 2 }
+        if incbState != 0 {
+          if isIndicConjunctLinker(s) {
+            incbState = 2
+          } else if !isIndicConjunctExtend(s) {
+            incbState = 0
+          }
+        }
         hangulPrev = 0
         pos = nextPos
         continue
@@ -923,23 +930,11 @@ public enum DiffEngine {
   }
 
   private static func isGraphemeControl(_ v: UInt32) -> Bool {
-    switch v {
-    case 0x0000...0x001F, 0x007F...0x009F, 0x00AD, 0x061C, 0x180E, 0x200B, 0x200E...0x200F,
-      0x2028...0x202E, 0x2060...0x206F, 0xFEFF, 0xFFF9...0xFFFB:
-      return true
-    default:
-      return false
-    }
+    UnicodeTables.isGraphemeControl(v)
   }
 
   private static func isGraphemePrepend(_ v: UInt32) -> Bool {
-    switch v {
-    case 0x0600...0x0605, 0x06DD, 0x070F, 0x0890...0x0891, 0x08E2, 0x0D4E, 0x110BD, 0x110CD,
-      0x111C2...0x111C3, 0x1193F, 0x11941, 0x11A3A, 0x11A84...0x11A89, 0x11D46, 0x11F02:
-      return true
-    default:
-      return false
-    }
+    UnicodeTables.isGraphemePrepend(v)
   }
 
   private static func isRegionalIndicator(_ v: UInt32) -> Bool {
@@ -948,114 +943,38 @@ public enum DiffEngine {
 
   private static func hangulKind(_ v: UInt32) -> Int {
     if (v >= 0x1100 && v <= 0x115F) || (v >= 0xA960 && v <= 0xA97C) { return 1 }  // L
-    if (v >= 0x1160 && v <= 0x11A7) || (v >= 0xD7B0 && v <= 0xD7C6) { return 2 }  // V
+    if (v >= 0x1160 && v <= 0x11A7) || (v >= 0xD7B0 && v <= 0xD7C6)
+      || v == 0x16D63 || (v >= 0x16D67 && v <= 0x16D6A)
+    {
+      return 2  // V
+    }
     if (v >= 0x11A8 && v <= 0x11FF) || (v >= 0xD7CB && v <= 0xD7FB) { return 3 }  // T
     if v >= 0xAC00 && v <= 0xD7A3 { return (v - 0xAC00) % 28 == 0 ? 4 : 5 }       // LV / LVT
     return 0
   }
 
   private static func isGraphemeExtend(_ v: UInt32) -> Bool {
-    switch v {
-    // Combining diacritical marks & symbol combining marks (incl. U+20E3 keycap)
-    case 0x0300...0x036F, 0x0483...0x0489, 0x0591...0x05BD, 0x05BF, 0x05C1...0x05C2,
-      0x05C4...0x05C5, 0x05C7, 0x0610...0x061A, 0x064B...0x065F, 0x0670, 0x06D6...0x06DC,
-      0x06DF...0x06E4, 0x06E7...0x06E8, 0x06EA...0x06ED, 0x0711, 0x0730...0x074A,
-      0x07A6...0x07B0, 0x07EB...0x07F3, 0x07FD, 0x0816...0x0819, 0x081B...0x0823,
-      0x0825...0x0827, 0x0829...0x082D, 0x0859...0x085B, 0x0898...0x089F, 0x08CA...0x08E1,
-      0x08E3...0x0902:
-      return true
-    // Indic non-spacing marks, nuktas, viramas (Devanagari..Sinhala, Thai, Lao, Tibetan, Myanmar, Khmer)
-    case 0x093A, 0x093C, 0x0941...0x0948, 0x094D, 0x0951...0x0957, 0x0962...0x0963,
-      0x0981, 0x09BC, 0x09BE, 0x09C1...0x09C4, 0x09CD, 0x09D7, 0x09E2...0x09E3, 0x09FE,
-      0x0A01...0x0A02, 0x0A3C, 0x0A41...0x0A42, 0x0A47...0x0A48, 0x0A4B...0x0A4D, 0x0A51,
-      0x0A70...0x0A71, 0x0A75,
-      0x0A81...0x0A82, 0x0ABC, 0x0AC1...0x0AC5, 0x0AC7...0x0AC8, 0x0ACD, 0x0AE2...0x0AE3,
-      0x0AFA...0x0AFF,
-      0x0B01, 0x0B3C, 0x0B3E...0x0B3F, 0x0B41...0x0B44, 0x0B4D, 0x0B55...0x0B57, 0x0B62...0x0B63,
-      0x0B82, 0x0BBE, 0x0BC0, 0x0BCD, 0x0BD7,
-      0x0C00, 0x0C04, 0x0C3C, 0x0C3E...0x0C40, 0x0C46...0x0C48, 0x0C4A...0x0C4D,
-      0x0C55...0x0C56, 0x0C62...0x0C63,
-      0x0C81, 0x0CBC, 0x0CBF, 0x0CC2, 0x0CC6, 0x0CCC...0x0CCD, 0x0CD5...0x0CD6, 0x0CE2...0x0CE3,
-      0x0D00...0x0D01, 0x0D3B...0x0D3C, 0x0D3E, 0x0D41...0x0D44, 0x0D4D, 0x0D57, 0x0D62...0x0D63,
-      0x0D81, 0x0DCA, 0x0DCF, 0x0DD2...0x0DD4, 0x0DD6, 0x0DDF,
-      0x0E31, 0x0E34...0x0E3A, 0x0E47...0x0E4E,
-      0x0EB1, 0x0EB4...0x0EBC, 0x0EC8...0x0ECE,
-      0x0F18...0x0F19, 0x0F35, 0x0F37, 0x0F39, 0x0F71...0x0F7E, 0x0F80...0x0F84,
-      0x0F86...0x0F87, 0x0F8D...0x0F97, 0x0F99...0x0FBC, 0x0FC6,
-      0x102D...0x1030, 0x1032...0x1037, 0x1039...0x103A, 0x103D...0x103E,
-      0x1712...0x1714, 0x1732...0x1733, 0x1752...0x1753, 0x1772...0x1773,
-      0x17B4...0x17B5, 0x17B7...0x17BD, 0x17C6, 0x17C9...0x17D3, 0x17DD:
-      return true
-    // Additional combining blocks, ZWNJ, variation selectors, emoji skin tones, tags
-    case 0x180B...0x180D, 0x180F, 0x1AB0...0x1AFF, 0x1DC0...0x1DFF, 0x200C, 0x20D0...0x20FF,
-      0x302A...0x302F, 0x3099...0x309A, 0xFE00...0xFE0F, 0xFE20...0xFE2F, 0xFF9E...0xFF9F,
-      0x1F3FB...0x1F3FF, 0xE0020...0xE007F, 0xE0100...0xE01EF:
-      return true
-    default:
-      return false
-    }
+    UnicodeTables.isGraphemeExtend(v)
   }
 
   private static func isGraphemeSpacingMark(_ v: UInt32) -> Bool {
-    switch v {
-    case 0x0903, 0x093B, 0x093E...0x0940, 0x0949...0x094C, 0x094E...0x094F,
-      0x0982...0x0983, 0x09BF...0x09C0, 0x09C7...0x09C8, 0x09CB...0x09CC,
-      0x0A03, 0x0A3E...0x0A40,
-      0x0A83, 0x0ABE...0x0AC0, 0x0AC9, 0x0ACB...0x0ACC,
-      0x0B02...0x0B03, 0x0B40, 0x0B47...0x0B48, 0x0B4B...0x0B4C,
-      0x0BBF, 0x0BC1...0x0BC2, 0x0BC6...0x0BC8, 0x0BCA...0x0BCC,
-      0x0C01...0x0C03, 0x0C41...0x0C44,
-      0x0C82...0x0C83, 0x0CBE, 0x0CC0...0x0CC1, 0x0CC3...0x0CC4, 0x0CC7...0x0CC8, 0x0CCA...0x0CCB,
-      0x0D02...0x0D03, 0x0D3F...0x0D40, 0x0D46...0x0D48, 0x0D4A...0x0D4C,
-      0x0D82...0x0D83, 0x0DD0...0x0DD1, 0x0DD8...0x0DDE, 0x0DF2...0x0DF3,
-      0x0E33, 0x0EB3, 0x0F3E...0x0F3F, 0x0F7F,
-      0x102B...0x102C, 0x1031, 0x1038, 0x103B...0x103C,
-      0x17B6, 0x17BE...0x17C5, 0x17C7...0x17C8:
-      return true
-    default:
-      return false
-    }
+    UnicodeTables.isGraphemeSpacingMark(v)
   }
 
   private static func isIndicConjunctLinker(_ v: UInt32) -> Bool {
-    switch v {
-    case 0x094D, 0x09CD, 0x0A4D, 0x0ACD, 0x0B4D, 0x0BCD, 0x0C4D, 0x0CCD, 0x0D4D, 0x0DCA,
-      0x1039, 0x17D2:
-      return true
-    default:
-      return false
-    }
+    UnicodeTables.isIndicConjunctLinker(v)
   }
 
   private static func isIndicConjunctConsonant(_ v: UInt32) -> Bool {
-    switch v {
-    case 0x0915...0x0939, 0x0958...0x095F,
-      0x0995...0x09B9, 0x09DC...0x09DF,
-      0x0A15...0x0A39, 0x0A59...0x0A5E,
-      0x0A95...0x0AB9,
-      0x0B15...0x0B39, 0x0B5C...0x0B5F,
-      0x0B95...0x0BB9,
-      0x0C15...0x0C39,
-      0x0C95...0x0CB9,
-      0x0D15...0x0D3A,
-      0x0D9A...0x0DC6:
-      return true
-    default:
-      return false
-    }
+    UnicodeTables.isIndicConjunctConsonant(v)
+  }
+
+  private static func isIndicConjunctExtend(_ v: UInt32) -> Bool {
+    UnicodeTables.isIndicConjunctExtend(v)
   }
 
   private static func isExtendedPictographic(_ v: UInt32) -> Bool {
-    switch v {
-    case 0x00A9, 0x00AE, 0x203C, 0x2049, 0x2122, 0x2139, 0x2194...0x2199, 0x21A9...0x21AA,
-      0x231A...0x231B, 0x2328, 0x2388, 0x23CF, 0x23E9...0x23F3, 0x23F8...0x23FA, 0x24C2,
-      0x25AA...0x25AB, 0x25B6, 0x25C0, 0x25FB...0x25FE, 0x2600...0x27BF, 0x2934...0x2935,
-      0x2B05...0x2B07, 0x2B1B...0x2B1C, 0x2B50, 0x2B55, 0x3030, 0x303D, 0x3297, 0x3299,
-      0x1F000...0x1FAFF:
-      return true
-    default:
-      return false
-    }
+    UnicodeTables.isExtendedPictographic(v)
   }
 
   private static func clusterClass(in bytes: [UInt8], from start: Int, to end: Int) -> CharacterClass {
@@ -1920,8 +1839,15 @@ public enum DiffEngine {
   }
 
   static func balanced(_ kinds: ArraySlice<TagKind>) -> Bool {
+    var unlimited = Int.max
+    return balanced(kinds, budget: &unlimited)
+  }
+
+  static func balanced(_ kinds: ArraySlice<TagKind>, budget: inout Int) -> Bool {
     var open: [[UInt8]] = []
     for kind in kinds {
+      guard budget > 0 else { return false }
+      budget -= 1
       switch kind {
       case .start(let name): open.append(name)
       case .end(let name):
@@ -1942,8 +1868,9 @@ public enum DiffEngine {
   /// left where it was if none is.
   static func balancedSlides(_ input: [(Operation, String)]) -> [(Operation, String)] {
     var diffs = input
+    var balanceBudget = 200_000
     var index = 0
-    while index < diffs.count {
+    while index < diffs.count && balanceBudget > 0 {
       let operation = diffs[index].0
       let before = index > 0 ? diffs[index - 1] : nil
       let after = index + 1 < diffs.count ? diffs[index + 1] : nil
@@ -1975,19 +1902,46 @@ public enum DiffEngine {
       // its right one; each place an offset into it.
       let stretch = left + edit + right
       let length = edit.count
+      guard length > 0 else {
+        index += 1
+        continue
+      }
       var lowest = left.count
       while lowest > 0 && same(stretch[lowest - 1], stretch[lowest - 1 + length]) { lowest -= 1 }
       var highest = left.count
       while highest + length < stretch.count && same(stretch[highest], stretch[highest + length]) { highest += 1 }
       var chosen: Int? = nil
-      if highest > lowest || (highest == lowest && lowest != left.count) {
+      if highest > lowest {
+        // `stretch[i] == stretch[i + length]` for every `i in lowest..<highest`, so
+        // every candidate window is a cyclic rotation of `kinds[0..<length]` and any
+        // offset >= `length` repeats an earlier identical window.
+        let maxShift = min(highest - lowest, length - 1)
         let sliceStart = lowest
-        let sliceEnd = highest + length
+        let sliceEnd = lowest + maxShift + length
         let kinds = stretch[sliceStart..<sliceEnd].map(tagKind)
-        var start = lowest
-        while start <= highest && chosen == nil {
-          if balanced(kinds[(start - sliceStart)..<(start - sliceStart + length)]) { chosen = start }
-          start += 1
+        var prefixDepth = [Int](repeating: 0, count: length)
+        var depth = 0
+        var minDepth = 0
+        for k in 0..<length {
+          prefixDepth[k] = depth
+          if depth < minDepth { minDepth = depth }
+          switch kinds[k] {
+          case .start: depth += 1
+          case .end: depth -= 1
+          case .other: break
+          }
+        }
+        let netDepth = depth
+        if netDepth == 0 {
+          var offset = 0
+          while offset <= maxShift && chosen == nil && balanceBudget > 0 {
+            if prefixDepth[offset] == minDepth {
+              if balanced(kinds[offset..<(offset + length)], budget: &balanceBudget) {
+                chosen = lowest + offset
+              }
+            }
+            offset += 1
+          }
         }
       }
       guard let place = chosen, place != left.count else {
@@ -2249,24 +2203,26 @@ public enum DiffEngine {
   /// equivalent spellings, or dashes, quotes and spaces of one family.
   public static func looksAlike(_ a: String, _ b: String) -> Bool {
     guard Array(a.utf8) != Array(b.utf8) else { return false }
-    #if SERVER
-      // Swift compares strings by canonical equivalence: a precomposed letter
-      // equals its decomposed spelling here and nowhere else in this file.
-      if a == b { return true }
-    #endif
     return skeleton(a) == skeleton(b)
   }
 
   static func skeleton(_ text: String) -> [UInt32] {
-    text.unicodeScalars.map { scalar in
-      switch scalar.value {
-      case 0x2D, 0x2010...0x2015, 0x2212, 0xFE58, 0xFE63, 0xFF0D: return 0x2D
-      case 0x27, 0x2018, 0x2019, 0x201B, 0x02BC, 0x2032: return 0x27
-      case 0x22, 0x201C, 0x201D, 0x201F, 0x2033: return 0x22
-      case 0x20, 0xA0, 0x1680, 0x2000...0x200A, 0x202F, 0x205F, 0x3000: return 0x20
-      default: return scalar.value
+    var scalars: [UInt32] = []
+    scalars.reserveCapacity(text.utf8.count)
+    for scalar in text.unicodeScalars {
+      scalars.append(scalar.value)
+    }
+    var decomposed = UnicodeTables.canonicalDecompose(scalars)
+    for i in 0..<decomposed.count {
+      switch decomposed[i] {
+      case 0x2D, 0x2010...0x2015, 0x2212, 0xFE58, 0xFE63, 0xFF0D: decomposed[i] = 0x2D
+      case 0x27, 0x2018, 0x2019, 0x201B, 0x02BC, 0x2032: decomposed[i] = 0x27
+      case 0x22, 0x201C, 0x201D, 0x201F, 0x2033: decomposed[i] = 0x22
+      case 0x20, 0xA0, 0x1680, 0x2000...0x200A, 0x202F, 0x205F, 0x3000: decomposed[i] = 0x20
+      default: break
       }
     }
+    return decomposed
   }
 
   static func withoutSpaces(_ text: String) -> [UInt8] {
