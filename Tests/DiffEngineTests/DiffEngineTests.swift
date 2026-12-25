@@ -640,5 +640,275 @@ struct DiffEngineTests {
       return
     }
   }
+
+  // MARK: - Shortest edit script, histogram hardening, graphemes, keys & P2 fixes
+
+  private func editDistance(_ script: [DiffEngine.Edit]) -> Int {
+    var count = 0
+    for step in script {
+      switch step {
+      case .keep: break
+      case .delete, .insert: count += 1
+      }
+    }
+    return count
+  }
+
+  private func verifyValidScript(
+    _ script: [DiffEngine.Edit], old: [[UInt8]], new: [[UInt8]]
+  ) {
+    var oldIdx = 0
+    var newIdx = 0
+    var reconstructed: [[UInt8]] = []
+    for step in script {
+      switch step {
+      case .keep(let o, let n):
+        #expect(o == oldIdx)
+        #expect(n == newIdx)
+        #expect(old[o] == new[n])
+        reconstructed.append(old[o])
+        oldIdx += 1
+        newIdx += 1
+      case .delete(let o):
+        #expect(o == oldIdx)
+        oldIdx += 1
+      case .insert(let n):
+        #expect(n == newIdx)
+        reconstructed.append(new[n])
+        newIdx += 1
+      }
+    }
+    #expect(oldIdx == old.count)
+    #expect(newIdx == new.count)
+    #expect(reconstructed == new)
+  }
+
+  private func dpEditDistance(_ old: [[UInt8]], _ new: [[UInt8]]) -> Int {
+    let n = old.count
+    let m = new.count
+    var dp = [Int](repeating: 0, count: (n + 1) * (m + 1))
+    let w = m + 1
+    for i in 0...n { dp[i * w] = i }
+    for j in 0...m { dp[j] = j }
+    for i in 1...n {
+      for j in 1...m {
+        if old[i - 1] == new[j - 1] {
+          dp[i * w + j] = dp[(i - 1) * w + (j - 1)]
+        } else {
+          dp[i * w + j] = 1 + min(dp[(i - 1) * w + j], dp[i * w + (j - 1)])
+        }
+      }
+    }
+    return dp[n * w + m]
+  }
+
+  @Test func editsProducesTrueShortestEditScript() {
+    let a = Array("A".utf8)
+    let b = Array("B".utf8)
+    let c = Array("C".utf8)
+
+    // Classic histogram counterexample: `A A B` -> `B A A` must have distance 2, not 4.
+    let old = [a, a, b]
+    let new = [b, a, a]
+    let script = DiffEngine.edits(old: old, new: new)
+    verifyValidScript(script, old: old, new: new)
+    #expect(editDistance(script) == 2)
+
+    // Additional asymmetric & cyclic sequences verified against exact DP distance.
+    let cases: [([[UInt8]], [[UInt8]])] = [
+      ([a, b, c], [c, a, b]),
+      ([a, a, a, b], [b, a, a, a]),
+      ([a], [b, c, b, c]),
+      ([a, b, c, a], [b, a, c, b, a]),
+      ([a, b, a, b, c], [c, a, b, a, b]),
+      ([a, b, c, dBytes("D")], [dBytes("D"), c, b, a]),
+    ]
+    for (lhs, rhs) in cases {
+      let s = DiffEngine.edits(old: lhs, new: rhs)
+      verifyValidScript(s, old: lhs, new: rhs)
+      #expect(editDistance(s) == dpEditDistance(lhs, rhs))
+    }
+  }
+
+  private func dBytes(_ s: String) -> [UInt8] { Array(s.utf8) }
+
+  @Test func histogramEditsAvoidsQuadraticPartitioningOnAlternatingAnchors() {
+    // Alternating unique anchors: `x1 A1 x2 A2 ... xN AN` vs `y1 A1 y2 A2 ... yN AN`.
+    let pairs = 4_000
+    var old: [[UInt8]] = []
+    var new: [[UInt8]] = []
+    old.reserveCapacity(pairs * 2)
+    new.reserveCapacity(pairs * 2)
+    for i in 0..<pairs {
+      old.append(Array("x\(i)".utf8))
+      old.append(Array("A\(i)".utf8))
+      new.append(Array("y\(i)".utf8))
+      new.append(Array("A\(i)".utf8))
+    }
+    let uniqueScript = DiffEngine.histogramEdits(old: old, new: new)
+    verifyValidScript(uniqueScript, old: old, new: new)
+    #expect(editDistance(uniqueScript) == pairs * 2)
+
+    // Repeated low-frequency (freq = 2) anchors where patience LIS does not apply:
+    // balanced midpoint tie-breaking avoids O(N^2) linear-depth subdivision.
+    let repPairs = 600
+    var repOld: [[UInt8]] = []
+    var repNew: [[UInt8]] = []
+    repOld.reserveCapacity(repPairs * 4)
+    repNew.reserveCapacity(repPairs * 4)
+    for copy in 0..<2 {
+      for i in 0..<repPairs {
+        repOld.append(Array("xo-\(copy)-\(i)".utf8))
+        repOld.append(Array("S\(i)".utf8))
+        repNew.append(Array("yn-\(copy)-\(i)".utf8))
+        repNew.append(Array("S\(i)".utf8))
+      }
+    }
+    let repScript = DiffEngine.histogramEdits(old: repOld, new: repNew)
+    verifyValidScript(repScript, old: repOld, new: repNew)
+    #expect(editDistance(repScript) == repPairs * 4)
+  }
+
+  @Test func diffSegmentsNeverSplitExtendedGraphemeClusters() {
+    // Keycap emoji: `#️⃣` (U+0023 U+FE0F U+20E3) -> `*️⃣` (U+002A U+FE0F U+20E3).
+    let keycap = DiffEngine.refine(old: "#\u{FE0F}\u{20E3}", new: "*\u{FE0F}\u{20E3}")
+    #expect(keycap.old == [.changed("#\u{FE0F}\u{20E3}")])
+    #expect(keycap.new == [.changed("*\u{FE0F}\u{20E3}")])
+
+    let keycapInWord = DiffEngine.refine(old: "foo#\u{FE0F}\u{20E3}bar", new: "foo*\u{FE0F}\u{20E3}bar")
+    #expect(keycapInWord.old == [.unchanged("foo"), .changed("#\u{FE0F}\u{20E3}"), .unchanged("bar")])
+    #expect(keycapInWord.new == [.unchanged("foo"), .changed("*\u{FE0F}\u{20E3}"), .unchanged("bar")])
+
+    // Combining marks on punctuation and space.
+    let punctCombining = DiffEngine.refine(old: "!\u{0301}", new: "?\u{0301}")
+    #expect(punctCombining.old == [.changed("!\u{0301}")])
+    #expect(punctCombining.new == [.changed("?\u{0301}")])
+
+    let spaceCombining = DiffEngine.refine(old: "a \u{0301}b", new: "a \u{0300}b")
+    #expect(spaceCombining.old == [.unchanged("a"), .changed(" \u{0301}"), .unchanged("b")])
+    #expect(spaceCombining.new == [.unchanged("a"), .changed(" \u{0300}"), .unchanged("b")])
+
+    // Variation selectors on punctuation-range emoji (`‼️` -> `⁉️`).
+    let vsEmoji = DiffEngine.refine(old: "\u{203C}\u{FE0F}", new: "\u{2049}\u{FE0F}")
+    #expect(vsEmoji.old == [.changed("\u{203C}\u{FE0F}")])
+    #expect(vsEmoji.new == [.changed("\u{2049}\u{FE0F}")])
+
+    // ZWJ sequences (`👩‍❤️‍👨` -> `👨‍❤️‍👨`).
+    let zwjOld = "\u{1F469}\u{200D}\u{2764}\u{FE0F}\u{200D}\u{1F468}"
+    let zwjNew = "\u{1F468}\u{200D}\u{2764}\u{FE0F}\u{200D}\u{1F468}"
+    let zwjDiff = DiffEngine.refine(old: zwjOld, new: zwjNew)
+    #expect(zwjDiff.old == [.changed(zwjOld)])
+    #expect(zwjDiff.new == [.changed(zwjNew)])
+
+    // Indic conjunct clusters (`क्ष` -> `क्त` and `क्ति`).
+    let indicOld = "\u{0915}\u{094D}\u{0937}"
+    let indicNew = "\u{0915}\u{094D}\u{0924}\u{093F}"
+    let indicDiff = DiffEngine.refine(old: indicOld, new: indicNew)
+    #expect(indicDiff.old == [.changed(indicOld)])
+    #expect(indicDiff.new == [.changed(indicNew)])
+
+    // Embedded/WASM byte-level grapheme tokenizer matches server grapheme tokenization.
+    let samples = [
+      "#\u{FE0F}\u{20E3}",
+      "*\u{FE0F}\u{20E3}",
+      "foo#\u{FE0F}\u{20E3}bar",
+      "!\u{0301}",
+      "a \u{0301}b",
+      "\u{203C}\u{FE0F}",
+      zwjOld,
+      indicOld,
+      indicNew,
+      "cafe\u{0301}",
+      "\u{1F1FA}\u{1F1F8}\u{1F1EC}\u{1F1E7}",
+      "a\u{2009}\u{2014}\u{00A0}b",
+    ]
+    for sample in samples {
+      #expect(DiffEngine.tokenizeBytes(Array(sample.utf8)) == DiffEngine.tokens(sample))
+    }
+  }
+
+  @Test func renderedTokenComparisonKeysNeverCollideOnControlCharacters() {
+    let singleStyle = DiffEngine.Token(text: "x", style: ["a\u{1E}b"])
+    let twoStyles = DiffEngine.Token(text: "x", style: ["a", "b"])
+    #expect(singleStyle.key != twoStyles.key)
+
+    let diffStyle = DiffEngine.lines(
+      old: [DiffEngine.RenderedLine(tokens: [singleStyle])],
+      new: [DiffEngine.RenderedLine(tokens: [twoStyles])])
+    #expect(kinds(diffStyle) == "-+")
+
+    let fieldBoundaryA = DiffEngine.Token(text: "b", style: ["a\u{1F}"])
+    let fieldBoundaryB = DiffEngine.Token(text: "\u{1F}b", style: ["a"])
+    #expect(fieldBoundaryA.key != fieldBoundaryB.key)
+
+    let oneTokenLine = DiffEngine.RenderedLine(tokens: [.init(text: "a\u{1D}\u{01}\u{1F}b")])
+    let twoTokenLine = DiffEngine.RenderedLine(tokens: [.init(text: "a"), .init(text: "b")])
+    #expect(oneTokenLine.key != twoTokenLine.key)
+
+    let figA = DiffEngine.RenderedLine(tokens: [.init(kind: .figure, text: "Cap", style: ["a\u{1E}b"])])
+    let figB = DiffEngine.RenderedLine(tokens: [.init(kind: .figure, text: "Cap", style: ["a", "b"])])
+    #expect(figA.figureGeometryKey != figB.figureGeometryKey)
+    let figDiff = DiffEngine.lines(old: [figA], new: [figB])
+    guard case .region? = figDiff[0].note else {
+      Issue.record("expected .region when figure styles differ only by control-character boundaries")
+      return
+    }
+  }
+
+  @Test func hunksMergeOverlappingContextLinearly() {
+    let lines: [DiffEngine.Line<String>] = (0..<10_000).map { i in
+      DiffEngine.Line(
+        kind: i.isMultiple(of: 2) ? .removed : .inserted,
+        content: "line",
+        segments: [.changed("line")],
+        oldNumber: i.isMultiple(of: 2) ? (i / 2) + 1 : nil,
+        newNumber: i.isMultiple(of: 2) ? nil : (i / 2) + 1,
+        note: nil)
+    }
+    let merged = DiffEngine.hunks(lines, context: 5_000)
+    #expect(merged.count == 1)
+    #expect(merged[0].count == lines.count)
+
+    // Adjacent context intervals touching at a boundary merge into one hunk,
+    // while a single excluded unchanged line splits into two hunks.
+    let base = (1...10).map { "l\($0)" }
+    var touching = base
+    touching[1] = "X2"
+    touching[4] = "X5"
+    let touchHunks = DiffEngine.hunks(
+      DiffEngine.lines(old: base.joined(separator: "\n"), new: touching.joined(separator: "\n")),
+      context: 1)
+    #expect(touchHunks.count == 1)
+
+    var separated = base
+    separated[1] = "X2"
+    separated[5] = "X6"
+    let sepHunks = DiffEngine.hunks(
+      DiffEngine.lines(old: base.joined(separator: "\n"), new: separated.joined(separator: "\n")),
+      context: 1)
+    #expect(sepHunks.count == 2)
+  }
+
+  @Test func bagUsesMarkupTokensWhenMarkupIsTrue() {
+    // Distinct elements with attributes must not gain spurious similarity from `<`, `=`, `"`, `>`.
+    let pBag = DiffEngine.bag(#"<p title="a>b">alpha</p>"#, markup: true)
+    let divBag = DiffEngine.bag(#"<div id="x" class="y">gamma</div>"#, markup: true)
+    #expect(DiffEngine.likeness(pBag, divBag) == 0)
+
+    // Plain tokenization still sees shared punctuation tokens.
+    let plainP = DiffEngine.bag(#"<p title="a>b">alpha</p>"#, markup: false)
+    let plainDiv = DiffEngine.bag(#"<div id="x" class="y">gamma</div>"#, markup: false)
+    #expect(DiffEngine.likeness(plainP, plainDiv) > 0)
+
+    // Paired markup lines prefer the matching tag even when an unrelated attributed element precedes it.
+    let lines = DiffEngine.lines(
+      old: #"<p title="a>b">alpha</p>"#,
+      new: "<div id=\"x\" class=\"y\">gamma</div>\n<p title=\"a>b\">ALPHA</p>",
+      markup: true)
+    let inserted = lines.filter { $0.kind == .inserted }
+    #expect(inserted.count == 2)
+    #expect(marked(inserted[0].segments) == #"[<div id="x" class="y">gamma</div>]"#)
+    #expect(marked(inserted[1].segments) == #"<p title="a>b">[ALPHA]</p>"#)
+  }
 }
 

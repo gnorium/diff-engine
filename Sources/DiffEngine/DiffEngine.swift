@@ -35,7 +35,21 @@ public enum DiffEngine {
   }
 
   /// The shortest edit script between two sequences of byte strings.
+  /// Computes an exact minimal edit script via iterative linear-space Myers
+  /// divide-and-conquer (falling back to bounded histogram partitioning only
+  /// if a pathological input exceeds the Myers step budget).
   public static func edits(old: [[UInt8]], new: [[UInt8]]) -> [Edit] {
+    computeEdits(old: old, new: new, useHistogram: false)
+  }
+
+  /// Heuristic histogram edit script favoring rare shared anchors, using
+  /// O(N log N) patience LIS alignment of unique anchors, balanced midpoint
+  /// tie-breaking, and a measurable work budget.
+  static func histogramEdits(old: [[UInt8]], new: [[UInt8]]) -> [Edit] {
+    computeEdits(old: old, new: new, useHistogram: true)
+  }
+
+  private static func computeEdits(old: [[UInt8]], new: [[UInt8]], useHistogram: Bool) -> [Edit] {
     var prefix = 0
     let minCount = min(old.count, new.count)
     while prefix < minCount && old[prefix] == new[prefix] {
@@ -63,7 +77,7 @@ public enum DiffEngine {
       }
     } else {
       // Intern middle byte strings into dense Int IDs via a flat open-addressed
-      // hash table so Myers compares integers instead of byte arrays.
+      // hash table so the diff operates on integers instead of byte arrays.
       let total = oldMidCount + newMidCount
       var capacity = 8
       while capacity < total * 2 { capacity &*= 2 }
@@ -101,9 +115,65 @@ public enum DiffEngine {
 
       var removed = [Bool](repeating: false, count: oldMidCount)
       var inserted = [Bool](repeating: false, count: newMidCount)
-      histogramDiff(
-        oldIDs, 0, oldMidCount, newIDs, 0, newMidCount, idCount: unique.count,
-        removed: &removed, inserted: &inserted)
+      if useHistogram {
+        histogramDiff(
+          oldIDs, 0, oldMidCount, newIDs, 0, newMidCount, idCount: unique.count,
+          removed: &removed, inserted: &inserted)
+      } else {
+        // Elements absent from the opposite sequence cannot be kept in any edit
+        // script; eliminating them preserves exact shortest-edit optimality while
+        // collapsing disjoint-token runs before Myers runs.
+        var oldFreq = [Int](repeating: 0, count: unique.count)
+        var newFreq = [Int](repeating: 0, count: unique.count)
+        for id in oldIDs { oldFreq[id] += 1 }
+        for id in newIDs { newFreq[id] += 1 }
+
+        var filteredOldIDs: [Int] = []
+        var filteredOldPos: [Int] = []
+        filteredOldIDs.reserveCapacity(oldMidCount)
+        filteredOldPos.reserveCapacity(oldMidCount)
+        for i in 0..<oldMidCount {
+          let id = oldIDs[i]
+          if newFreq[id] > 0 {
+            filteredOldIDs.append(id)
+            filteredOldPos.append(i)
+          } else {
+            removed[i] = true
+          }
+        }
+
+        var filteredNewIDs: [Int] = []
+        var filteredNewPos: [Int] = []
+        filteredNewIDs.reserveCapacity(newMidCount)
+        filteredNewPos.reserveCapacity(newMidCount)
+        for j in 0..<newMidCount {
+          let id = newIDs[j]
+          if oldFreq[id] > 0 {
+            filteredNewIDs.append(id)
+            filteredNewPos.append(j)
+          } else {
+            inserted[j] = true
+          }
+        }
+
+        if filteredOldIDs.isEmpty {
+          for pos in filteredNewPos { inserted[pos] = true }
+        } else if filteredNewIDs.isEmpty {
+          for pos in filteredOldPos { removed[pos] = true }
+        } else {
+          var filteredRemoved = [Bool](repeating: false, count: filteredOldIDs.count)
+          var filteredInserted = [Bool](repeating: false, count: filteredNewIDs.count)
+          myersDiff(
+            filteredOldIDs, filteredNewIDs, idCount: unique.count,
+            removed: &filteredRemoved, inserted: &filteredInserted)
+          for k in 0..<filteredOldIDs.count where filteredRemoved[k] {
+            removed[filteredOldPos[k]] = true
+          }
+          for k in 0..<filteredNewIDs.count where filteredInserted[k] {
+            inserted[filteredNewPos[k]] = true
+          }
+        }
+      }
       var i = 0
       var j = 0
       while i < oldMidCount || j < newMidCount {
@@ -280,7 +350,7 @@ public enum DiffEngine {
       }
       return block
     }
-    for edit in edits(old: keys.0, new: keys.1) {
+    for edit in histogramEdits(old: keys.0, new: keys.1) {
       switch edit {
       case .keep(let i, let j):
         flush()
@@ -365,16 +435,46 @@ public enum DiffEngine {
   static let alignable = 250_000
 
   /// A line's tokens, white space aside, each as its bytes' FNV-1a hash,
-  /// sorted: what `likeness` counts in common.
+  /// sorted: what `likeness` counts in common. When `markup` is true, tags,
+  /// comments, CDATA, and PIs are tokenized via `markupTokens` (with
+  /// attribute-level inner tokens scoped to each opening/self-closing element's
+  /// tag form so same-element tags with edited attributes still pair cleanly
+  /// while distinct tags do not share `<`/`>` punctuation).
   static func bag(_ text: String, markup: Bool) -> [UInt64] {
     var out: [UInt64] = []
-    for token in tokens(text) where !isSpace(token) {
+    func appendHash(_ bytes: [UInt8]) {
       var hash: UInt64 = 0xcbf2_9ce4_8422_2325
-      for byte in token.utf8 {
+      for byte in bytes {
         hash ^= UInt64(byte)
         hash = hash &* 0x0000_0100_0000_01B3
       }
       out.append(hash)
+    }
+    if markup {
+      for token in markupTokens(text) where !isSpace(token) {
+        appendHash([0] + Array(token.utf8))
+        if let form = tagForm(token) {
+          let tagPrefix: [UInt8]
+          switch form {
+          case .start(let name): tagPrefix = [1] + name + [0]
+          case .selfClosing(let name): tagPrefix = [2] + name + [0]
+          }
+          for inner in tokens(token) where !isSpace(inner) {
+            let innerBytes = Array(inner.utf8)
+            if innerBytes.count == 1 {
+              let b = innerBytes[0]
+              if b == 0x3C || b == 0x3E || b == 0x2F || b == 0x3D || b == 0x22 || b == 0x27 {
+                continue
+              }
+            }
+            appendHash(tagPrefix + innerBytes)
+          }
+        }
+      }
+    } else {
+      for token in tokens(text) where !isSpace(token) {
+        appendHash(Array(token.utf8))
+      }
     }
     out.sort()
     return out
@@ -433,27 +533,30 @@ public enum DiffEngine {
   }
 
   /// The changed lines with `context` lines either side, in runs: a run ends
-  /// where more than twice the context stands unchanged.
+  /// where more than twice the context stands unchanged. Merges overlapping
+  /// context intervals in a single O(N) pass.
   public static func hunks<C: Sendable>(_ lines: [Line<C>], context: Int) -> [[Line<C>]] {
+    guard !lines.isEmpty else { return [] }
     let context = max(0, context)
-    var shown = [Bool](repeating: false, count: lines.count)
-    for (index, line) in lines.enumerated() where line.isChange {
+    let lastIndex = lines.count - 1
+    var intervals: [(start: Int, end: Int)] = []
+    for index in 0..<lines.count where lines[index].isChange {
       let from = index > context ? index - context : 0
       let (sum, overflow) = index.addingReportingOverflow(context)
-      let to = overflow ? lines.count - 1 : min(lines.count - 1, sum)
-      for k in from...to { shown[k] = true }
-    }
-    var out: [[Line<C>]] = []
-    var current: [Line<C>] = []
-    for (index, line) in lines.enumerated() {
-      if shown[index] {
-        current.append(line)
-      } else if !current.isEmpty {
-        out.append(current)
-        current = []
+      let to = overflow ? lastIndex : min(lastIndex, sum)
+      if let last = intervals.last, from <= last.end + 1 {
+        if to > last.end {
+          intervals[intervals.count - 1].end = to
+        }
+      } else {
+        intervals.append((from, to))
       }
     }
-    if !current.isEmpty { out.append(current) }
+    var out: [[Line<C>]] = []
+    out.reserveCapacity(intervals.count)
+    for interval in intervals {
+      out.append(Array(lines[interval.start...interval.end]))
+    }
     return out
   }
 
@@ -539,7 +642,7 @@ public enum DiffEngine {
     let a = markup ? markupTokens(old) : tokens(old)
     let b = markup ? markupTokens(new) : tokens(new)
     var diffs: [(Operation, String)] = []
-    for edit in edits(old: a.map { Array($0.utf8) }, new: b.map { Array($0.utf8) }) {
+    for edit in histogramEdits(old: a.map { Array($0.utf8) }, new: b.map { Array($0.utf8) }) {
       switch edit {
       case .keep(let i, _): diffs.append((.equal, a[i]))
       case .delete(let i): diffs.append((.delete, a[i]))
@@ -678,7 +781,7 @@ public enum DiffEngine {
 
   /// A number's segments, between its points.
   static func segments(_ number: String) -> [[UInt8]] {
-    guard !number.isEmpty else { return [] }
+    guard !number.utf8.isEmpty else { return [] }
     return number.utf8.split(separator: 0x2E, omittingEmptySubsequences: false).map(Array.init)
   }
 
@@ -709,12 +812,274 @@ public enum DiffEngine {
     return nil
   }
 
-  /// Words, runs of white space, and each punctuation mark on its own—so
-  /// a change of one tag's attribute is a change of that value, not of the
-  /// whole tag, and a dash closed up ("a — b" → "a—b") is a change of the
-  /// spaces around it. Read by Unicode scalar (`CharacterClass`).
-  public static func tokens(_ text: String) -> [String] {
-    let bytes = Array(text.utf8)
+  /// Pure-Swift UAX #29 extended grapheme cluster boundary scanner operating on
+  /// UTF-8 bytes without stdlib Unicode tables (Embedded Swift / WASM safe).
+  /// Covers CRLF, controls, Hangul Jamo, combining marks, variation selectors,
+  /// keycap sequences, emoji modifiers & tags, ZWJ pictographic sequences,
+  /// regional indicator flag pairs, and Indic conjunct clusters.
+  static func nextGraphemeClusterEnd(in bytes: [UInt8], from start: Int) -> Int {
+    let count = bytes.count
+    guard start < count else { return start }
+    guard let first = decodeUTF8Scalar(bytes, at: start) else { return start + 1 }
+    let s0 = first.scalar
+    var pos = first.next
+    if s0 == 0x0D {
+      if pos < count && bytes[pos] == 0x0A { return pos + 1 }
+      return pos
+    }
+    if s0 == 0x0A || isGraphemeControl(s0) { return pos }
+
+    var prevWasPrepend = isGraphemePrepend(s0)
+    var riCount = isRegionalIndicator(s0) ? 1 : 0
+    var extPictState = isExtendedPictographic(s0) ? 1 : 0  // 0: none, 1: base, 2: zwj
+    var incbState = isIndicConjunctConsonant(s0) ? 1 : 0   // 0: none, 1: consonant, 2: linker
+    var hangulPrev = hangulKind(s0)
+
+    while pos < count {
+      guard let decoded = decodeUTF8Scalar(bytes, at: pos) else { break }
+      let s = decoded.scalar
+      let nextPos = decoded.next
+      if s == 0x0D || s == 0x0A || isGraphemeControl(s) { break }
+      // GB9: × (Extend | ZWJ)
+      if s == 0x200D {
+        prevWasPrepend = false
+        riCount = 0
+        extPictState = (extPictState == 1) ? 2 : 0
+        hangulPrev = 0
+        pos = nextPos
+        continue
+      }
+      if isGraphemeExtend(s) {
+        prevWasPrepend = false
+        riCount = 0
+        if extPictState == 2 { extPictState = 0 }
+        if incbState != 0 && isIndicConjunctLinker(s) { incbState = 2 }
+        hangulPrev = 0
+        pos = nextPos
+        continue
+      }
+      // GB9a: × SpacingMark
+      if isGraphemeSpacingMark(s) {
+        prevWasPrepend = false
+        riCount = 0
+        extPictState = 0
+        incbState = 0
+        hangulPrev = 0
+        pos = nextPos
+        continue
+      }
+      // GB9b: Prepend ×
+      if prevWasPrepend {
+        prevWasPrepend = isGraphemePrepend(s)
+        riCount = isRegionalIndicator(s) ? 1 : 0
+        extPictState = isExtendedPictographic(s) ? 1 : 0
+        incbState = isIndicConjunctConsonant(s) ? 1 : 0
+        hangulPrev = hangulKind(s)
+        pos = nextPos
+        continue
+      }
+      // GB9c: Indic Conjunct Break (Consonant [Extend|Linker]* Linker [Extend|Linker]* × Consonant)
+      if incbState == 2 && isIndicConjunctConsonant(s) {
+        prevWasPrepend = false
+        riCount = 0
+        extPictState = 0
+        incbState = 1
+        hangulPrev = 0
+        pos = nextPos
+        continue
+      }
+      // GB11: Extended_Pictographic Extend* ZWJ × Extended_Pictographic
+      if extPictState == 2 && isExtendedPictographic(s) {
+        prevWasPrepend = false
+        riCount = 0
+        extPictState = 1
+        incbState = 0
+        hangulPrev = 0
+        pos = nextPos
+        continue
+      }
+      // GB6/GB7/GB8: Hangul syllable sequences (1: L, 2: V, 3: T, 4: LV, 5: LVT)
+      let hk = hangulKind(s)
+      if hk != 0 && hangulPrev != 0 {
+        let joins =
+          (hangulPrev == 1 && (hk == 1 || hk == 2 || hk == 4 || hk == 5))
+          || ((hangulPrev == 4 || hangulPrev == 2) && (hk == 2 || hk == 3))
+          || ((hangulPrev == 5 || hangulPrev == 3) && hk == 3)
+        if joins {
+          hangulPrev = hk
+          pos = nextPos
+          continue
+        }
+      }
+      // GB12/GB13: Regional Indicator pairs
+      if riCount == 1 && isRegionalIndicator(s) {
+        riCount = 2
+        pos = nextPos
+        continue
+      }
+      break
+    }
+    return pos
+  }
+
+  private static func isGraphemeControl(_ v: UInt32) -> Bool {
+    switch v {
+    case 0x0000...0x001F, 0x007F...0x009F, 0x00AD, 0x061C, 0x180E, 0x200B, 0x200E...0x200F,
+      0x2028...0x202E, 0x2060...0x206F, 0xFEFF, 0xFFF9...0xFFFB:
+      return true
+    default:
+      return false
+    }
+  }
+
+  private static func isGraphemePrepend(_ v: UInt32) -> Bool {
+    switch v {
+    case 0x0600...0x0605, 0x06DD, 0x070F, 0x0890...0x0891, 0x08E2, 0x0D4E, 0x110BD, 0x110CD,
+      0x111C2...0x111C3, 0x1193F, 0x11941, 0x11A3A, 0x11A84...0x11A89, 0x11D46, 0x11F02:
+      return true
+    default:
+      return false
+    }
+  }
+
+  private static func isRegionalIndicator(_ v: UInt32) -> Bool {
+    v >= 0x1F1E6 && v <= 0x1F1FF
+  }
+
+  private static func hangulKind(_ v: UInt32) -> Int {
+    if (v >= 0x1100 && v <= 0x115F) || (v >= 0xA960 && v <= 0xA97C) { return 1 }  // L
+    if (v >= 0x1160 && v <= 0x11A7) || (v >= 0xD7B0 && v <= 0xD7C6) { return 2 }  // V
+    if (v >= 0x11A8 && v <= 0x11FF) || (v >= 0xD7CB && v <= 0xD7FB) { return 3 }  // T
+    if v >= 0xAC00 && v <= 0xD7A3 { return (v - 0xAC00) % 28 == 0 ? 4 : 5 }       // LV / LVT
+    return 0
+  }
+
+  private static func isGraphemeExtend(_ v: UInt32) -> Bool {
+    switch v {
+    // Combining diacritical marks & symbol combining marks (incl. U+20E3 keycap)
+    case 0x0300...0x036F, 0x0483...0x0489, 0x0591...0x05BD, 0x05BF, 0x05C1...0x05C2,
+      0x05C4...0x05C5, 0x05C7, 0x0610...0x061A, 0x064B...0x065F, 0x0670, 0x06D6...0x06DC,
+      0x06DF...0x06E4, 0x06E7...0x06E8, 0x06EA...0x06ED, 0x0711, 0x0730...0x074A,
+      0x07A6...0x07B0, 0x07EB...0x07F3, 0x07FD, 0x0816...0x0819, 0x081B...0x0823,
+      0x0825...0x0827, 0x0829...0x082D, 0x0859...0x085B, 0x0898...0x089F, 0x08CA...0x08E1,
+      0x08E3...0x0902:
+      return true
+    // Indic non-spacing marks, nuktas, viramas (Devanagari..Sinhala, Thai, Lao, Tibetan, Myanmar, Khmer)
+    case 0x093A, 0x093C, 0x0941...0x0948, 0x094D, 0x0951...0x0957, 0x0962...0x0963,
+      0x0981, 0x09BC, 0x09BE, 0x09C1...0x09C4, 0x09CD, 0x09D7, 0x09E2...0x09E3, 0x09FE,
+      0x0A01...0x0A02, 0x0A3C, 0x0A41...0x0A42, 0x0A47...0x0A48, 0x0A4B...0x0A4D, 0x0A51,
+      0x0A70...0x0A71, 0x0A75,
+      0x0A81...0x0A82, 0x0ABC, 0x0AC1...0x0AC5, 0x0AC7...0x0AC8, 0x0ACD, 0x0AE2...0x0AE3,
+      0x0AFA...0x0AFF,
+      0x0B01, 0x0B3C, 0x0B3E...0x0B3F, 0x0B41...0x0B44, 0x0B4D, 0x0B55...0x0B57, 0x0B62...0x0B63,
+      0x0B82, 0x0BBE, 0x0BC0, 0x0BCD, 0x0BD7,
+      0x0C00, 0x0C04, 0x0C3C, 0x0C3E...0x0C40, 0x0C46...0x0C48, 0x0C4A...0x0C4D,
+      0x0C55...0x0C56, 0x0C62...0x0C63,
+      0x0C81, 0x0CBC, 0x0CBF, 0x0CC2, 0x0CC6, 0x0CCC...0x0CCD, 0x0CD5...0x0CD6, 0x0CE2...0x0CE3,
+      0x0D00...0x0D01, 0x0D3B...0x0D3C, 0x0D3E, 0x0D41...0x0D44, 0x0D4D, 0x0D57, 0x0D62...0x0D63,
+      0x0D81, 0x0DCA, 0x0DCF, 0x0DD2...0x0DD4, 0x0DD6, 0x0DDF,
+      0x0E31, 0x0E34...0x0E3A, 0x0E47...0x0E4E,
+      0x0EB1, 0x0EB4...0x0EBC, 0x0EC8...0x0ECE,
+      0x0F18...0x0F19, 0x0F35, 0x0F37, 0x0F39, 0x0F71...0x0F7E, 0x0F80...0x0F84,
+      0x0F86...0x0F87, 0x0F8D...0x0F97, 0x0F99...0x0FBC, 0x0FC6,
+      0x102D...0x1030, 0x1032...0x1037, 0x1039...0x103A, 0x103D...0x103E,
+      0x1712...0x1714, 0x1732...0x1733, 0x1752...0x1753, 0x1772...0x1773,
+      0x17B4...0x17B5, 0x17B7...0x17BD, 0x17C6, 0x17C9...0x17D3, 0x17DD:
+      return true
+    // Additional combining blocks, ZWNJ, variation selectors, emoji skin tones, tags
+    case 0x180B...0x180D, 0x180F, 0x1AB0...0x1AFF, 0x1DC0...0x1DFF, 0x200C, 0x20D0...0x20FF,
+      0x302A...0x302F, 0x3099...0x309A, 0xFE00...0xFE0F, 0xFE20...0xFE2F, 0xFF9E...0xFF9F,
+      0x1F3FB...0x1F3FF, 0xE0020...0xE007F, 0xE0100...0xE01EF:
+      return true
+    default:
+      return false
+    }
+  }
+
+  private static func isGraphemeSpacingMark(_ v: UInt32) -> Bool {
+    switch v {
+    case 0x0903, 0x093B, 0x093E...0x0940, 0x0949...0x094C, 0x094E...0x094F,
+      0x0982...0x0983, 0x09BF...0x09C0, 0x09C7...0x09C8, 0x09CB...0x09CC,
+      0x0A03, 0x0A3E...0x0A40,
+      0x0A83, 0x0ABE...0x0AC0, 0x0AC9, 0x0ACB...0x0ACC,
+      0x0B02...0x0B03, 0x0B40, 0x0B47...0x0B48, 0x0B4B...0x0B4C,
+      0x0BBF, 0x0BC1...0x0BC2, 0x0BC6...0x0BC8, 0x0BCA...0x0BCC,
+      0x0C01...0x0C03, 0x0C41...0x0C44,
+      0x0C82...0x0C83, 0x0CBE, 0x0CC0...0x0CC1, 0x0CC3...0x0CC4, 0x0CC7...0x0CC8, 0x0CCA...0x0CCB,
+      0x0D02...0x0D03, 0x0D3F...0x0D40, 0x0D46...0x0D48, 0x0D4A...0x0D4C,
+      0x0D82...0x0D83, 0x0DD0...0x0DD1, 0x0DD8...0x0DDE, 0x0DF2...0x0DF3,
+      0x0E33, 0x0EB3, 0x0F3E...0x0F3F, 0x0F7F,
+      0x102B...0x102C, 0x1031, 0x1038, 0x103B...0x103C,
+      0x17B6, 0x17BE...0x17C5, 0x17C7...0x17C8:
+      return true
+    default:
+      return false
+    }
+  }
+
+  private static func isIndicConjunctLinker(_ v: UInt32) -> Bool {
+    switch v {
+    case 0x094D, 0x09CD, 0x0A4D, 0x0ACD, 0x0B4D, 0x0BCD, 0x0C4D, 0x0CCD, 0x0D4D, 0x0DCA,
+      0x1039, 0x17D2:
+      return true
+    default:
+      return false
+    }
+  }
+
+  private static func isIndicConjunctConsonant(_ v: UInt32) -> Bool {
+    switch v {
+    case 0x0915...0x0939, 0x0958...0x095F,
+      0x0995...0x09B9, 0x09DC...0x09DF,
+      0x0A15...0x0A39, 0x0A59...0x0A5E,
+      0x0A95...0x0AB9,
+      0x0B15...0x0B39, 0x0B5C...0x0B5F,
+      0x0B95...0x0BB9,
+      0x0C15...0x0C39,
+      0x0C95...0x0CB9,
+      0x0D15...0x0D3A,
+      0x0D9A...0x0DC6:
+      return true
+    default:
+      return false
+    }
+  }
+
+  private static func isExtendedPictographic(_ v: UInt32) -> Bool {
+    switch v {
+    case 0x00A9, 0x00AE, 0x203C, 0x2049, 0x2122, 0x2139, 0x2194...0x2199, 0x21A9...0x21AA,
+      0x231A...0x231B, 0x2328, 0x2388, 0x23CF, 0x23E9...0x23F3, 0x23F8...0x23FA, 0x24C2,
+      0x25AA...0x25AB, 0x25B6, 0x25C0, 0x25FB...0x25FE, 0x2600...0x27BF, 0x2934...0x2935,
+      0x2B05...0x2B07, 0x2B1B...0x2B1C, 0x2B50, 0x2B55, 0x3030, 0x303D, 0x3297, 0x3299,
+      0x1F000...0x1FAFF:
+      return true
+    default:
+      return false
+    }
+  }
+
+  private static func clusterClass(in bytes: [UInt8], from start: Int, to end: Int) -> CharacterClass {
+    guard let first = decodeUTF8Scalar(bytes, at: start) else { return .word }
+    let firstKind = CharacterClass(first.scalar)
+    switch firstKind {
+    case .space:
+      var pos = first.next
+      while pos < end {
+        guard let decoded = decodeUTF8Scalar(bytes, at: pos) else { return .punctuation }
+        guard case .space = CharacterClass(decoded.scalar) else { return .punctuation }
+        pos = decoded.next
+      }
+      return .space
+    case .punctuation:
+      return .punctuation
+    case .word:
+      return .word
+    }
+  }
+
+  /// Pure-byte grapheme-cluster tokenizer shared by Embedded Swift WASM and
+  /// directly testable on server platforms.
+  static func tokenizeBytes(_ bytes: [UInt8]) -> [String] {
     let count = bytes.count
     guard count > 0 else { return [] }
     var out: [String] = []
@@ -722,15 +1087,8 @@ public enum DiffEngine {
     var currentClass = CharacterClass.word
     var i = 0
     while i < count {
-      let kind: CharacterClass
-      let next: Int
-      if let decoded = decodeUTF8Scalar(bytes, at: i) {
-        kind = CharacterClass(decoded.scalar)
-        next = decoded.next
-      } else {
-        kind = .word
-        next = i + 1
-      }
+      let next = nextGraphemeClusterEnd(in: bytes, from: i)
+      let kind = clusterClass(in: bytes, from: i, to: next)
       if case .punctuation = kind {
         if runStart >= 0 {
           out.append(String(decoding: bytes[runStart..<i], as: UTF8.self))
@@ -751,6 +1109,69 @@ public enum DiffEngine {
       out.append(String(decoding: bytes[runStart..<count], as: UTF8.self))
     }
     return out
+  }
+
+  /// Words, runs of white space, and each punctuation mark on its own—so
+  /// a change of one tag's attribute is a change of that value, not of the
+  /// whole tag, and a dash closed up ("a — b" → "a—b") is a change of the
+  /// spaces around it. Always segments on extended grapheme cluster boundaries
+  /// so keycap emoji, combining marks, variation selectors, ZWJ sequences, and
+  /// Indic clusters are never split across tokens or diff segments.
+  public static func tokens(_ text: String) -> [String] {
+    #if SERVER
+      guard !text.utf8.isEmpty else { return [] }
+      var out: [String] = []
+      var runStart: String.Index? = nil
+      var currentClass = CharacterClass.word
+      var i = text.startIndex
+      while i < text.endIndex {
+        let next = text.index(after: i)
+        let cluster = text[i..<next]
+        var scalars = cluster.unicodeScalars.makeIterator()
+        let kind: CharacterClass
+        if let first = scalars.next() {
+          let firstKind = CharacterClass(first.value)
+          switch firstKind {
+          case .space:
+            var allSpace = true
+            while let s = scalars.next() {
+              guard case .space = CharacterClass(s.value) else {
+                allSpace = false
+                break
+              }
+            }
+            kind = allSpace ? .space : .punctuation
+          case .punctuation:
+            kind = .punctuation
+          case .word:
+            kind = .word
+          }
+        } else {
+          kind = .word
+        }
+        if case .punctuation = kind {
+          if let start = runStart {
+            out.append(String(text[start..<i]))
+            runStart = nil
+          }
+          out.append(String(cluster))
+        } else if let start = runStart, !kind.continues(currentClass) {
+          out.append(String(text[start..<i]))
+          runStart = i
+          currentClass = kind
+        } else if runStart == nil {
+          runStart = i
+          currentClass = kind
+        }
+        i = next
+      }
+      if let start = runStart {
+        out.append(String(text[start..<text.endIndex]))
+      }
+      return out
+    #else
+      return tokenizeBytes(Array(text.utf8))
+    #endif
   }
 
   /// XML's tokens: each tag, comment, CDATA section, or processing instruction
@@ -918,28 +1339,27 @@ public enum DiffEngine {
     return false
   }
 
-  /// Histogram diff (JGit / Git `xdiff/xhistogram.c`) over dense interned
-  /// token IDs: trims common prefix/suffix, anchors on the lowest-frequency
-  /// common element (up to `histogramMaxOccurrences`, breaking ties by the
-  /// longest contiguous matching run), and subdivides iteratively using an
-  /// explicit worklist (pushing the larger partition first so stack depth is
-  /// O(log N) and call-stack depth is O(1) for WASM safety). Reuses occurrence
-  /// buffers across partitions, resetting only touched IDs in O(oldLen).
-  /// Falls back to Myers (`CollectionDifference`) when every common line
-  /// exceeds the frequency cap. Pure flat arrays—no hashing, Embedded Swift safe.
-  private static let histogramMaxOccurrences = 64
+  /// Iterative linear-space Myers divide-and-conquer (Myers 1986, Section 4b)
+  /// over dense interned token IDs: computes a true shortest edit script in
+  /// O((N + M) * D) time and O(N + M) space with O(1) call-stack depth (WASM
+  /// safe). Falls back to bounded `histogramDiff` only if a pathological input
+  /// exceeds `myersWorkBudget`.
+  private static let myersWorkBudget = 8_000_000
 
-  private static func histogramDiff(
-    _ oldIDs: [Int], _ initialA0: Int, _ initialA1: Int,
-    _ newIDs: [Int], _ initialB0: Int, _ initialB1: Int,
+  private static func myersDiff(
+    _ oldIDs: [Int],
+    _ newIDs: [Int],
     idCount: Int,
     removed: inout [Bool],
     inserted: inout [Bool]
   ) {
-    var counts = [Int](repeating: 0, count: idCount)
-    var head = [Int](repeating: -1, count: idCount)
-    var nextPos = [Int](repeating: -1, count: oldIDs.count)
-    var stack: [(a0: Int, a1: Int, b0: Int, b1: Int)] = [(initialA0, initialA1, initialB0, initialB1)]
+    let totalLen = oldIDs.count + newIDs.count
+    let maxHalf = (totalLen + 1) / 2 + 2
+    let offset = maxHalf
+    var vf = [Int](repeating: -1, count: maxHalf * 2 + 2)
+    var vb = [Int](repeating: 0, count: maxHalf * 2 + 2)
+    var stack: [(a0: Int, a1: Int, b0: Int, b1: Int)] = [(0, oldIDs.count, 0, newIDs.count)]
+    var budget = myersWorkBudget
 
     while let range = stack.popLast() {
       var aStart = range.a0
@@ -962,15 +1382,362 @@ public enum DiffEngine {
         for i in aStart..<aEnd { removed[i] = true }
         continue
       }
-      // Record per-ID occurrence count and singly-linked position list in `oldIDs[aStart..<aEnd]`.
+
+      let n = aEnd - aStart
+      let m = bEnd - bStart
+      let delta = n - m
+      let odd = (delta & 1) != 0
+      let maxD = (n + m + 1) / 2
+      let invalidB = n + 1
+
+      // Prefix and suffix are trimmed so `d = 0` cannot match at either corner.
+      vf[offset] = 0
+      vb[offset] = n
+
+      var found = false
+      var budgetExhausted = false
+      var midStartX = 0
+      var midStartY = 0
+      var midEndX = 0
+      var midEndY = 0
+
+      for d in 1...maxD {
+        budget -= (2 * d + 1)
+        if budget < 0 {
+          budgetExhausted = true
+          break
+        }
+
+        // Forward search on diagonals k in [-d, d] step 2.
+        var k = -d
+        while k <= d {
+          var bestX = -1
+          if k < d {
+            let xDown = vf[offset + k + 1]
+            if xDown >= 0 && xDown - k <= m {
+              bestX = xDown
+            }
+          }
+          if k > -d {
+            let xPrev = vf[offset + k - 1]
+            if xPrev >= 0 && xPrev + 1 <= n && xPrev + 1 > bestX {
+              bestX = xPrev + 1
+            }
+          }
+          if bestX < 0 {
+            vf[offset + k] = -1
+            k += 2
+            continue
+          }
+          var x = bestX
+          var y = x - k
+          let snakeStartX = x
+          let snakeStartY = y
+          while x < n && y < m && oldIDs[aStart + x] == newIDs[bStart + y] {
+            x += 1
+            y += 1
+          }
+          vf[offset + k] = x
+          if odd {
+            let c = delta - k
+            if c >= -(d - 1) && c <= d - 1 {
+              let bx = vb[offset + c]
+              if bx <= n && x >= bx {
+                midStartX = snakeStartX
+                midStartY = snakeStartY
+                midEndX = x
+                midEndY = y
+                found = true
+                break
+              }
+            }
+          }
+          k += 2
+        }
+        if found { break }
+
+        // Backward search on diagonals c in [-d, d] step 2 (forward diagonal k = delta - c).
+        var c = -d
+        while c <= d {
+          let fk = delta - c
+          var bestX = invalidB
+          if c < d {
+            let xUp = vb[offset + c + 1]
+            if xUp <= n && xUp - fk >= 0 {
+              bestX = xUp
+            }
+          }
+          if c > -d {
+            let xPrev = vb[offset + c - 1]
+            if xPrev <= n && xPrev - 1 >= 0 && xPrev - 1 < bestX {
+              bestX = xPrev - 1
+            }
+          }
+          if bestX > n {
+            vb[offset + c] = invalidB
+            c += 2
+            continue
+          }
+          var x = bestX
+          var y = x - fk
+          let snakeEndX = x
+          let snakeEndY = y
+          while x > 0 && y > 0 && oldIDs[aStart + x - 1] == newIDs[bStart + y - 1] {
+            x -= 1
+            y -= 1
+          }
+          vb[offset + c] = x
+          if !odd && fk >= -d && fk <= d {
+            let fx = vf[offset + fk]
+            if fx >= 0 && fx >= x {
+              midStartX = x
+              midStartY = y
+              midEndX = snakeEndX
+              midEndY = snakeEndY
+              found = true
+              break
+            }
+          }
+          c += 2
+        }
+        if found { break }
+      }
+
+      if budgetExhausted {
+        histogramDiff(
+          oldIDs, aStart, aEnd, newIDs, bStart, bEnd, idCount: idCount,
+          removed: &removed, inserted: &inserted)
+        continue
+      }
+
+      if found {
+        let leftA0 = aStart
+        let leftA1 = aStart + midStartX
+        let leftB0 = bStart
+        let leftB1 = bStart + midStartY
+        let rightA0 = aStart + midEndX
+        let rightA1 = aEnd
+        let rightB0 = bStart + midEndY
+        let rightB1 = bEnd
+        let leftSize = (leftA1 - leftA0) + (leftB1 - leftB0)
+        let rightSize = (rightA1 - rightA0) + (rightB1 - rightB0)
+        if leftSize >= rightSize {
+          if leftSize > 0 { stack.append((leftA0, leftA1, leftB0, leftB1)) }
+          if rightSize > 0 { stack.append((rightA0, rightA1, rightB0, rightB1)) }
+        } else {
+          if rightSize > 0 { stack.append((rightA0, rightA1, rightB0, rightB1)) }
+          if leftSize > 0 { stack.append((leftA0, leftA1, leftB0, leftB1)) }
+        }
+      } else {
+        for i in aStart..<aEnd { removed[i] = true }
+        for j in bStart..<bEnd { inserted[j] = true }
+      }
+    }
+  }
+
+  /// Histogram diff (JGit / Git `xdiff/xhistogram.c`) over dense interned
+  /// token IDs, hardened against quadratic partitioning:
+  /// 1. Aligns all mutually-unique anchors in a single O(U log U) patience/LIS
+  ///    pass so alternating unique anchors `x1 A1 x2 A2 ... xN AN` resolve
+  ///    linearithmically instead of O(N^2).
+  /// 2. Breaks frequency/length ties toward the partition midpoint so repeated
+  ///    low-frequency anchors split symmetrically in O(log N) depth.
+  /// 3. Enforces a measurable work budget and uses an explicit worklist (O(1)
+  ///    call-stack depth, pure flat arrays, Embedded Swift safe).
+  private static let histogramMaxOccurrences = 64
+
+  private static func histogramDiff(
+    _ oldIDs: [Int], _ initialA0: Int, _ initialA1: Int,
+    _ newIDs: [Int], _ initialB0: Int, _ initialB1: Int,
+    idCount: Int,
+    removed: inout [Bool],
+    inserted: inout [Bool]
+  ) {
+    var counts = [Int](repeating: 0, count: idCount)
+    var newCounts = [Int](repeating: 0, count: idCount)
+    var head = [Int](repeating: -1, count: idCount)
+    var nextPos = [Int](repeating: -1, count: oldIDs.count)
+    var stack: [(a0: Int, a1: Int, b0: Int, b1: Int)] = [(initialA0, initialA1, initialB0, initialB1)]
+    let initialSpan = (initialA1 - initialA0) + (initialB1 - initialB0)
+    var workBudget = max(8_192, initialSpan * 64)
+
+    while let range = stack.popLast() {
+      var aStart = range.a0
+      var aEnd = range.a1
+      var bStart = range.b0
+      var bEnd = range.b1
+      while aStart < aEnd && bStart < bEnd && oldIDs[aStart] == newIDs[bStart] {
+        aStart += 1
+        bStart += 1
+      }
+      while aStart < aEnd && bStart < bEnd && oldIDs[aEnd - 1] == newIDs[bEnd - 1] {
+        aEnd -= 1
+        bEnd -= 1
+      }
+      if aStart >= aEnd {
+        for j in bStart..<bEnd { inserted[j] = true }
+        continue
+      }
+      if bStart >= bEnd {
+        for i in aStart..<aEnd { removed[i] = true }
+        continue
+      }
+      let span = (aEnd - aStart) + (bEnd - bStart)
+      workBudget -= span
+      if workBudget < 0 {
+        for i in aStart..<aEnd { removed[i] = true }
+        for j in bStart..<bEnd { inserted[j] = true }
+        continue
+      }
+
+      // Record per-ID occurrence counts and singly-linked position list in `oldIDs[aStart..<aEnd]`.
       for i in stride(from: aEnd - 1, through: aStart, by: -1) {
         let id = oldIDs[i]
         counts[id] += 1
         nextPos[i] = head[id]
         head[id] = i
       }
+      var hasCommon = false
+      var uniqueAnchorCount = 0
+      for j in bStart..<bEnd {
+        let id = newIDs[j]
+        let oldF = counts[id]
+        if oldF > 0 {
+          hasCommon = true
+          newCounts[id] += 1
+          if oldF == 1 {
+            if newCounts[id] == 1 {
+              uniqueAnchorCount += 1
+            } else if newCounts[id] == 2 {
+              uniqueAnchorCount -= 1
+            }
+          }
+        }
+      }
+
+      if !hasCommon {
+        for i in aStart..<aEnd {
+          let id = oldIDs[i]
+          counts[id] = 0
+          head[id] = -1
+        }
+        for i in aStart..<aEnd { removed[i] = true }
+        for j in bStart..<bEnd { inserted[j] = true }
+        continue
+      }
+
+      // Fast path: align all mutually-unique anchors in one O(U log U) patience/LIS pass.
+      if uniqueAnchorCount > 0 {
+        var anchorOld: [Int] = []
+        var anchorNew: [Int] = []
+        anchorOld.reserveCapacity(uniqueAnchorCount)
+        anchorNew.reserveCapacity(uniqueAnchorCount)
+        for j in bStart..<bEnd {
+          let id = newIDs[j]
+          if counts[id] == 1 && newCounts[id] == 1 {
+            anchorOld.append(head[id])
+            anchorNew.append(j)
+          }
+        }
+        // Reset touched buffers before pushing subproblems.
+        for j in bStart..<bEnd { newCounts[newIDs[j]] = 0 }
+        for i in aStart..<aEnd {
+          let id = oldIDs[i]
+          counts[id] = 0
+          head[id] = -1
+        }
+
+        // Patience LIS on `anchorOld` (indices in `anchorNew` are already strictly increasing).
+        let uCount = anchorOld.count
+        var tailIndices: [Int] = []
+        tailIndices.reserveCapacity(uCount)
+        var prevAnchor = [Int](repeating: -1, count: uCount)
+        for idx in 0..<uCount {
+          let value = anchorOld[idx]
+          var lo = 0
+          var hi = tailIndices.count
+          while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if anchorOld[tailIndices[mid]] < value {
+              lo = mid + 1
+            } else {
+              hi = mid
+            }
+          }
+          if lo > 0 { prevAnchor[idx] = tailIndices[lo - 1] }
+          if lo == tailIndices.count {
+            tailIndices.append(idx)
+          } else {
+            tailIndices[lo] = idx
+          }
+        }
+        var chain: [(Int, Int)] = []
+        chain.reserveCapacity(tailIndices.count)
+        var cur = tailIndices[tailIndices.count - 1]
+        while cur >= 0 {
+          chain.append((anchorOld[cur], anchorNew[cur]))
+          cur = prevAnchor[cur]
+        }
+        chain.reverse()
+
+        // Emit sub-gaps between aligned unique anchors (resolving trivial 0/1-side gaps inline).
+        var gaps: [(a0: Int, a1: Int, b0: Int, b1: Int)] = []
+        var prevA = aStart
+        var prevB = bStart
+        for (ancA, ancB) in chain {
+          if prevA == ancA {
+            for j in prevB..<ancB { inserted[j] = true }
+          } else if prevB == ancB {
+            for i in prevA..<ancA { removed[i] = true }
+          } else if ancA - prevA == 1 && ancB - prevB == 1 {
+            if oldIDs[prevA] != newIDs[prevB] {
+              removed[prevA] = true
+              inserted[prevB] = true
+            }
+          } else {
+            gaps.append((prevA, ancA, prevB, ancB))
+          }
+          prevA = ancA + 1
+          prevB = ancB + 1
+        }
+        if prevA == aEnd {
+          for j in prevB..<bEnd { inserted[j] = true }
+        } else if prevB == bEnd {
+          for i in prevA..<aEnd { removed[i] = true }
+        } else if aEnd - prevA == 1 && bEnd - prevB == 1 {
+          if oldIDs[prevA] != newIDs[prevB] {
+            removed[prevA] = true
+            inserted[prevB] = true
+          }
+        } else {
+          gaps.append((prevA, aEnd, prevB, bEnd))
+        }
+        // Push the largest gap first so stack depth stays bounded.
+        if !gaps.isEmpty {
+          var maxIdx = 0
+          var maxSize = (gaps[0].a1 - gaps[0].a0) + (gaps[0].b1 - gaps[0].b0)
+          for g in 1..<gaps.count {
+            let sz = (gaps[g].a1 - gaps[g].a0) + (gaps[g].b1 - gaps[g].b0)
+            if sz > maxSize {
+              maxSize = sz
+              maxIdx = g
+            }
+          }
+          stack.append(gaps[maxIdx])
+          for g in 0..<gaps.count where g != maxIdx {
+            stack.append(gaps[g])
+          }
+        }
+        continue
+      }
+
+      // No mutually-unique anchors: select lowest-frequency common run, breaking
+      // ties by longest run and then closest to the partition midpoint.
+      let midA = aStart + (aEnd - aStart) / 2
+      let midB = bStart + (bEnd - bStart) / 2
       var bestFreq = histogramMaxOccurrences + 1
       var bestLen = 0
+      var bestDist = Int.max
       var bestA = -1
       var bestB = -1
       var j = bStart
@@ -981,6 +1748,7 @@ public enum DiffEngine {
           var pos = head[id]
           var nextJ = j + 1
           while pos >= 0 {
+            workBudget -= 1
             var la = pos
             var lb = j
             var minFreq = freq
@@ -999,9 +1767,18 @@ public enum DiffEngine {
               rb += 1
             }
             let runLen = ra - la
-            if minFreq < bestFreq || (minFreq == bestFreq && runLen > bestLen) {
+            let centerA = la + runLen / 2
+            let centerB = lb + runLen / 2
+            let dA = centerA >= midA ? centerA - midA : midA - centerA
+            let dB = centerB >= midB ? centerB - midB : midB - centerB
+            let dist = dA + dB
+            if minFreq < bestFreq
+              || (minFreq == bestFreq && runLen > bestLen)
+              || (minFreq == bestFreq && runLen == bestLen && dist < bestDist)
+            {
               bestFreq = minFreq
               bestLen = runLen
+              bestDist = dist
               bestA = la
               bestB = lb
             }
@@ -1013,7 +1790,8 @@ public enum DiffEngine {
           j += 1
         }
       }
-      // Reset only touched IDs so buffer clearing stays O(aEnd - aStart).
+      // Reset only touched IDs so buffer clearing stays O(aEnd - aStart + bEnd - bStart).
+      for j in bStart..<bEnd { newCounts[newIDs[j]] = 0 }
       for i in aStart..<aEnd {
         let id = oldIDs[i]
         counts[id] = 0
@@ -1039,14 +1817,9 @@ public enum DiffEngine {
           if leftSize > 0 { stack.append((leftA0, leftA1, leftB0, leftB1)) }
         }
       } else {
-        let oldSlice = Array(oldIDs[aStart..<aEnd])
-        let newSlice = Array(newIDs[bStart..<bEnd])
-        for change in newSlice.difference(from: oldSlice) {
-          switch change {
-          case .remove(let offset, _, _): removed[aStart + offset] = true
-          case .insert(let offset, _, _): inserted[bStart + offset] = true
-          }
-        }
+        // Every common element exceeded `histogramMaxOccurrences`; finish cleanly.
+        for i in aStart..<aEnd { removed[i] = true }
+        for j in bStart..<bEnd { inserted[j] = true }
       }
     }
   }
@@ -1348,6 +2121,25 @@ public enum DiffEngine {
     segments.append(segment)
   }
 
+  /// Appends a non-negative integer as an unambiguous self-delimiting unsigned
+  /// LEB128 varint (Embedded Swift safe).
+  private static func appendVarint(_ value: Int, to bytes: inout [UInt8]) {
+    var n = UInt64(value)
+    while n >= 0x80 {
+      bytes.append(UInt8(n & 0x7F) | 0x80)
+      n >>= 7
+    }
+    bytes.append(UInt8(n))
+  }
+
+  /// Appends a UTF-8 string prefixed by its exact byte length so arbitrary
+  /// control characters or delimiters inside strings can never collide.
+  private static func appendLengthPrefixed(_ string: String, to bytes: inout [UInt8]) {
+    let utf8 = string.utf8
+    appendVarint(utf8.count, to: &bytes)
+    bytes.append(contentsOf: utf8)
+  }
+
   // MARK: - Rendered text
 
   /// A stretch of one rendered line set one way, or something that stands
@@ -1373,20 +2165,22 @@ public enum DiffEngine {
       self.style = style
     }
 
-    var key: [UInt8] {
-      var bytes: [UInt8]
+    func appendKey(to bytes: inout [UInt8]) {
       switch kind {
-      case .text: bytes = [1]
-      case .formula: bytes = [2]
-      case .figure: bytes = [3]
+      case .text: bytes.append(1)
+      case .formula: bytes.append(2)
+      case .figure: bytes.append(3)
       }
-      for (index, name) in style.enumerated() {
-        if index > 0 { bytes.append(0x1E) }
-        bytes.append(contentsOf: Array(name.utf8))
+      DiffEngine.appendVarint(style.count, to: &bytes)
+      for name in style {
+        DiffEngine.appendLengthPrefixed(name, to: &bytes)
       }
-      bytes.append(0x1F)
-      bytes.append(contentsOf: Array(text.utf8))
-      bytes.append(0x1D)
+      DiffEngine.appendLengthPrefixed(text, to: &bytes)
+    }
+
+    var key: [UInt8] {
+      var bytes: [UInt8] = []
+      appendKey(to: &bytes)
       return bytes
     }
   }
@@ -1408,7 +2202,7 @@ public enum DiffEngine {
     /// What it reads, without its formatting.
     public var text: String {
       var out = ""
-      for token in tokens { out += token.text }
+      for token in tokens { out.append(token.text) }
       return out
     }
 
@@ -1419,25 +2213,30 @@ public enum DiffEngine {
       }
     }
 
-    /// Byte-exact encoding of every `.figure` token's geometry (`style`),
-    /// compared to verify whether figure regions actually changed.
+    /// Byte-exact length-prefixed encoding of every `.figure` token's geometry
+    /// (`style`), compared to verify whether figure regions actually changed.
     var figureGeometryKey: [UInt8] {
+      var figureCount = 0
+      for token in tokens {
+        if case .figure = token.kind { figureCount += 1 }
+      }
       var bytes: [UInt8] = []
+      DiffEngine.appendVarint(figureCount, to: &bytes)
       for token in tokens {
         guard case .figure = token.kind else { continue }
-        for (index, name) in token.style.enumerated() {
-          if index > 0 { bytes.append(0x1E) }
-          bytes.append(contentsOf: name.utf8)
+        DiffEngine.appendVarint(token.style.count, to: &bytes)
+        for name in token.style {
+          DiffEngine.appendLengthPrefixed(name, to: &bytes)
         }
-        bytes.append(0x1D)
       }
       return bytes
     }
 
     var bodyKey: [UInt8] {
-      var bytes = Array(role.utf8)
-      bytes.append(0x1C)
-      for token in tokens { bytes.append(contentsOf: token.key) }
+      var bytes: [UInt8] = []
+      DiffEngine.appendLengthPrefixed(role, to: &bytes)
+      DiffEngine.appendVarint(tokens.count, to: &bytes)
+      for token in tokens { token.appendKey(to: &bytes) }
       return bytes
     }
 
@@ -1477,17 +2276,13 @@ public enum DiffEngine {
     out.reserveCapacity(count)
     var i = 0
     while i < count {
-      if let decoded = decodeUTF8Scalar(bytes, at: i) {
-        if case .space = CharacterClass(decoded.scalar) {
-          i = decoded.next
-          continue
-        }
-        out.append(contentsOf: bytes[i..<decoded.next])
-        i = decoded.next
-      } else {
-        out.append(bytes[i])
-        i += 1
+      let next = nextGraphemeClusterEnd(in: bytes, from: i)
+      if case .space = clusterClass(in: bytes, from: i, to: next) {
+        i = next
+        continue
       }
+      out.append(contentsOf: bytes[i..<next])
+      i = next
     }
     return out
   }
