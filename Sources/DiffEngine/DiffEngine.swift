@@ -64,9 +64,10 @@ public enum DiffEngine {
     let hash: UInt64
   }
 
-  /// Heuristic histogram edit script directly over `[String]` lines without
-  /// materializing per-line `[UInt8]` copies.
-  private static func histogramEditsStrings(old: [String], new: [String]) -> [Edit] {
+  /// Budgeted Myers edit script directly over `[String]` lines without
+  /// materializing per-line `[UInt8]` copies, falling back to bounded histogram
+  /// only if the Myers work budget is exhausted.
+  private static func editsStrings(old: [String], new: [String]) -> [Edit] {
     var prefix = 0
     let minCount = min(old.count, new.count)
     while prefix < minCount && same(old[prefix], new[prefix]) {
@@ -79,87 +80,54 @@ public enum DiffEngine {
     }
     let oldMidCount = old.count - prefix - suffix
     let newMidCount = new.count - prefix - suffix
-    var script: [Edit] = []
-    script.reserveCapacity(old.count + new.count - prefix - suffix)
-    for i in 0..<prefix {
-      script.append(.keep(old: i, new: i))
+    if oldMidCount == 0 || newMidCount == 0 {
+      return solveEdits(
+        oldIDs: [], newIDs: [], idCount: 0,
+        prefix: prefix, oldCount: old.count, newCount: new.count, suffix: suffix,
+        useHistogram: false)
     }
-    if oldMidCount == 0 {
-      for j in 0..<newMidCount {
-        script.append(.insert(new: prefix + j))
+    let total = oldMidCount + newMidCount
+    var capacity = 8
+    while capacity < total * 2 { capacity &*= 2 }
+    let mask = capacity - 1
+    var slots = [Int](repeating: -1, count: capacity)
+    var unique: [String] = []
+    var uniqueHashes: [UInt64] = []
+    unique.reserveCapacity(total)
+    uniqueHashes.reserveCapacity(total)
+    func intern(_ text: String) -> Int {
+      var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+      for byte in text.utf8 {
+        hash ^= UInt64(byte)
+        hash = hash &* 0x0000_0100_0000_01B3
       }
-    } else if newMidCount == 0 {
-      for i in 0..<oldMidCount {
-        script.append(.delete(old: prefix + i))
-      }
-    } else {
-      let total = oldMidCount + newMidCount
-      var capacity = 8
-      while capacity < total * 2 { capacity &*= 2 }
-      let mask = capacity - 1
-      var slots = [Int](repeating: -1, count: capacity)
-      var unique: [String] = []
-      var uniqueHashes: [UInt64] = []
-      unique.reserveCapacity(total)
-      uniqueHashes.reserveCapacity(total)
-      func intern(_ text: String) -> Int {
-        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
-        for byte in text.utf8 {
-          hash ^= UInt64(byte)
-          hash = hash &* 0x0000_0100_0000_01B3
+      var slot = Int(truncatingIfNeeded: hash) & mask
+      while true {
+        let existing = slots[slot]
+        if existing < 0 {
+          let id = unique.count
+          unique.append(text)
+          uniqueHashes.append(hash)
+          slots[slot] = id
+          return id
         }
-        var slot = Int(truncatingIfNeeded: hash) & mask
-        while true {
-          let existing = slots[slot]
-          if existing < 0 {
-            let id = unique.count
-            unique.append(text)
-            uniqueHashes.append(hash)
-            slots[slot] = id
-            return id
-          }
-          if uniqueHashes[existing] == hash && same(unique[existing], text) {
-            return existing
-          }
-          slot = (slot + 1) & mask
+        if uniqueHashes[existing] == hash && same(unique[existing], text) {
+          return existing
         }
+        slot = (slot + 1) & mask
       }
-      var oldIDs: [Int] = []
-      oldIDs.reserveCapacity(oldMidCount)
-      for i in 0..<oldMidCount { oldIDs.append(intern(old[prefix + i])) }
-      var newIDs: [Int] = []
-      newIDs.reserveCapacity(newMidCount)
-      for j in 0..<newMidCount { newIDs.append(intern(new[prefix + j])) }
+    }
+    var oldIDs: [Int] = []
+    oldIDs.reserveCapacity(oldMidCount)
+    for i in 0..<oldMidCount { oldIDs.append(intern(old[prefix + i])) }
+    var newIDs: [Int] = []
+    newIDs.reserveCapacity(newMidCount)
+    for j in 0..<newMidCount { newIDs.append(intern(new[prefix + j])) }
 
-      var removed = [Bool](repeating: false, count: oldMidCount)
-      var inserted = [Bool](repeating: false, count: newMidCount)
-      histogramDiff(
-        oldIDs, 0, oldMidCount, newIDs, 0, newMidCount, idCount: unique.count,
-        removed: &removed, inserted: &inserted)
-      var i = 0
-      var j = 0
-      while i < oldMidCount || j < newMidCount {
-        if i < oldMidCount && removed[i] {
-          script.append(.delete(old: prefix + i))
-          i += 1
-        } else if j < newMidCount && inserted[j] {
-          script.append(.insert(new: prefix + j))
-          j += 1
-        } else if i < oldMidCount && j < newMidCount {
-          script.append(.keep(old: prefix + i, new: prefix + j))
-          i += 1
-          j += 1
-        } else {
-          break
-        }
-      }
-    }
-    let oldSuffixStart = old.count - suffix
-    let newSuffixStart = new.count - suffix
-    for k in 0..<suffix {
-      script.append(.keep(old: oldSuffixStart + k, new: newSuffixStart + k))
-    }
-    return script
+    return solveEdits(
+      oldIDs: oldIDs, newIDs: newIDs, idCount: unique.count,
+      prefix: prefix, oldCount: old.count, newCount: new.count, suffix: suffix,
+      useHistogram: false)
   }
 
   @inline(__always)
@@ -189,10 +157,11 @@ public enum DiffEngine {
     return true
   }
 
-  /// Heuristic histogram edit script over source-backed `TokenSlice` descriptors
+  /// Budgeted Myers edit script over source-backed `TokenSlice` descriptors
   /// referencing `oldBytes` and `newBytes` directly (zero per-token `[UInt8]`
-  /// allocation during interning).
-  private static func histogramEditsSlices(
+  /// allocation during interning), falling back to bounded histogram only if
+  /// the Myers work budget is exhausted.
+  private static func editsSlices(
     oldBytes: [UInt8],
     oldSlices: [TokenSlice],
     newBytes: [UInt8],
@@ -220,91 +189,58 @@ public enum DiffEngine {
     }
     let oldMidCount = oldSlices.count - prefix - suffix
     let newMidCount = newSlices.count - prefix - suffix
-    var script: [Edit] = []
-    script.reserveCapacity(oldSlices.count + newSlices.count - prefix - suffix)
-    for i in 0..<prefix {
-      script.append(.keep(old: i, new: i))
+    if oldMidCount == 0 || newMidCount == 0 {
+      return solveEdits(
+        oldIDs: [], newIDs: [], idCount: 0,
+        prefix: prefix, oldCount: oldSlices.count, newCount: newSlices.count, suffix: suffix,
+        useHistogram: false)
     }
-    if oldMidCount == 0 {
-      for j in 0..<newMidCount {
-        script.append(.insert(new: prefix + j))
-      }
-    } else if newMidCount == 0 {
-      for i in 0..<oldMidCount {
-        script.append(.delete(old: prefix + i))
-      }
-    } else {
-      struct InternEntry {
-        let fromNew: Bool
-        let start: Int
-        let end: Int
-        let hash: UInt64
-      }
-      let total = oldMidCount + newMidCount
-      var capacity = 8
-      while capacity < total * 2 { capacity &*= 2 }
-      let mask = capacity - 1
-      var slots = [Int](repeating: -1, count: capacity)
-      var unique: [InternEntry] = []
-      unique.reserveCapacity(total)
-      func intern(_ slice: TokenSlice, fromNew: Bool) -> Int {
-        let targetBytes = fromNew ? newBytes : oldBytes
-        var slot = Int(truncatingIfNeeded: slice.hash) & mask
-        while true {
-          let existing = slots[slot]
-          if existing < 0 {
-            let id = unique.count
-            unique.append(
-              InternEntry(fromNew: fromNew, start: slice.start, end: slice.end, hash: slice.hash))
-            slots[slot] = id
-            return id
-          }
-          let entry = unique[existing]
-          if entry.hash == slice.hash {
-            let entryBytes = entry.fromNew ? newBytes : oldBytes
-            if sliceEquals(entryBytes, entry.start, entry.end, targetBytes, slice.start, slice.end) {
-              return existing
-            }
-          }
-          slot = (slot + 1) & mask
+    struct InternEntry {
+      let fromNew: Bool
+      let start: Int
+      let end: Int
+      let hash: UInt64
+    }
+    let total = oldMidCount + newMidCount
+    var capacity = 8
+    while capacity < total * 2 { capacity &*= 2 }
+    let mask = capacity - 1
+    var slots = [Int](repeating: -1, count: capacity)
+    var unique: [InternEntry] = []
+    unique.reserveCapacity(total)
+    func intern(_ slice: TokenSlice, fromNew: Bool) -> Int {
+      let targetBytes = fromNew ? newBytes : oldBytes
+      var slot = Int(truncatingIfNeeded: slice.hash) & mask
+      while true {
+        let existing = slots[slot]
+        if existing < 0 {
+          let id = unique.count
+          unique.append(
+            InternEntry(fromNew: fromNew, start: slice.start, end: slice.end, hash: slice.hash))
+          slots[slot] = id
+          return id
         }
+        let entry = unique[existing]
+        if entry.hash == slice.hash {
+          let entryBytes = entry.fromNew ? newBytes : oldBytes
+          if sliceEquals(entryBytes, entry.start, entry.end, targetBytes, slice.start, slice.end) {
+            return existing
+          }
+        }
+        slot = (slot + 1) & mask
       }
-      var oldIDs: [Int] = []
-      oldIDs.reserveCapacity(oldMidCount)
-      for i in 0..<oldMidCount { oldIDs.append(intern(oldSlices[prefix + i], fromNew: false)) }
-      var newIDs: [Int] = []
-      newIDs.reserveCapacity(newMidCount)
-      for j in 0..<newMidCount { newIDs.append(intern(newSlices[prefix + j], fromNew: true)) }
+    }
+    var oldIDs: [Int] = []
+    oldIDs.reserveCapacity(oldMidCount)
+    for i in 0..<oldMidCount { oldIDs.append(intern(oldSlices[prefix + i], fromNew: false)) }
+    var newIDs: [Int] = []
+    newIDs.reserveCapacity(newMidCount)
+    for j in 0..<newMidCount { newIDs.append(intern(newSlices[prefix + j], fromNew: true)) }
 
-      var removed = [Bool](repeating: false, count: oldMidCount)
-      var inserted = [Bool](repeating: false, count: newMidCount)
-      histogramDiff(
-        oldIDs, 0, oldMidCount, newIDs, 0, newMidCount, idCount: unique.count,
-        removed: &removed, inserted: &inserted)
-      var i = 0
-      var j = 0
-      while i < oldMidCount || j < newMidCount {
-        if i < oldMidCount && removed[i] {
-          script.append(.delete(old: prefix + i))
-          i += 1
-        } else if j < newMidCount && inserted[j] {
-          script.append(.insert(new: prefix + j))
-          j += 1
-        } else if i < oldMidCount && j < newMidCount {
-          script.append(.keep(old: prefix + i, new: prefix + j))
-          i += 1
-          j += 1
-        } else {
-          break
-        }
-      }
-    }
-    let oldSuffixStart = oldSlices.count - suffix
-    let newSuffixStart = newSlices.count - suffix
-    for k in 0..<suffix {
-      script.append(.keep(old: oldSuffixStart + k, new: newSuffixStart + k))
-    }
-    return script
+    return solveEdits(
+      oldIDs: oldIDs, newIDs: newIDs, idCount: unique.count,
+      prefix: prefix, oldCount: oldSlices.count, newCount: newSlices.count, suffix: suffix,
+      useHistogram: false)
   }
 
   /// Heuristic histogram edit script favoring rare shared anchors, using
@@ -314,82 +250,46 @@ public enum DiffEngine {
     computeEdits(old: old, new: new, useHistogram: true)
   }
 
-  private static func computeEdits(old: [[UInt8]], new: [[UInt8]], useHistogram: Bool) -> [Edit] {
-    var prefix = 0
-    let minCount = min(old.count, new.count)
-    while prefix < minCount && old[prefix] == new[prefix] {
-      prefix += 1
-    }
-    var suffix = 0
-    let maxSuffix = min(old.count - prefix, new.count - prefix)
-    while suffix < maxSuffix && old[old.count - 1 - suffix] == new[new.count - 1 - suffix] {
-      suffix += 1
-    }
-    let oldMidCount = old.count - prefix - suffix
-    let newMidCount = new.count - prefix - suffix
+  private static func solveEdits(
+    oldIDs: [Int],
+    newIDs: [Int],
+    idCount: Int,
+    prefix: Int,
+    oldCount: Int,
+    newCount: Int,
+    suffix: Int,
+    useHistogram: Bool
+  ) -> [Edit] {
+    let oldMidCount = oldIDs.count
+    let newMidCount = newIDs.count
     var script: [Edit] = []
-    script.reserveCapacity(old.count + new.count - prefix - suffix)
+    script.reserveCapacity(oldCount + newCount - prefix - suffix)
     for i in 0..<prefix {
       script.append(.keep(old: i, new: i))
     }
     if oldMidCount == 0 {
-      for j in 0..<newMidCount {
+      let midCount = newCount - prefix - suffix
+      for j in 0..<midCount {
         script.append(.insert(new: prefix + j))
       }
     } else if newMidCount == 0 {
-      for i in 0..<oldMidCount {
+      let midCount = oldCount - prefix - suffix
+      for i in 0..<midCount {
         script.append(.delete(old: prefix + i))
       }
     } else {
-      // Intern middle byte strings into dense Int IDs via a flat open-addressed
-      // hash table so the diff operates on integers instead of byte arrays.
-      let total = oldMidCount + newMidCount
-      var capacity = 8
-      while capacity < total * 2 { capacity &*= 2 }
-      let mask = capacity - 1
-      var slots = [Int](repeating: -1, count: capacity)
-      var unique: [[UInt8]] = []
-      unique.reserveCapacity(total)
-      func intern(_ bytes: [UInt8]) -> Int {
-        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
-        for byte in bytes {
-          hash ^= UInt64(byte)
-          hash = hash &* 0x0000_0100_0000_01B3
-        }
-        var slot = Int(truncatingIfNeeded: hash) & mask
-        while true {
-          let existing = slots[slot]
-          if existing < 0 {
-            let id = unique.count
-            unique.append(bytes)
-            slots[slot] = id
-            return id
-          }
-          if unique[existing] == bytes {
-            return existing
-          }
-          slot = (slot + 1) & mask
-        }
-      }
-      var oldIDs: [Int] = []
-      oldIDs.reserveCapacity(oldMidCount)
-      for i in 0..<oldMidCount { oldIDs.append(intern(old[prefix + i])) }
-      var newIDs: [Int] = []
-      newIDs.reserveCapacity(newMidCount)
-      for j in 0..<newMidCount { newIDs.append(intern(new[prefix + j])) }
-
       var removed = [Bool](repeating: false, count: oldMidCount)
       var inserted = [Bool](repeating: false, count: newMidCount)
       if useHistogram {
         histogramDiff(
-          oldIDs, 0, oldMidCount, newIDs, 0, newMidCount, idCount: unique.count,
+          oldIDs, 0, oldMidCount, newIDs, 0, newMidCount, idCount: idCount,
           removed: &removed, inserted: &inserted)
       } else {
         // Elements absent from the opposite sequence cannot be kept in any edit
         // script; eliminating them preserves exact shortest-edit optimality while
         // collapsing disjoint-token runs before Myers runs.
-        var oldFreq = [Int](repeating: 0, count: unique.count)
-        var newFreq = [Int](repeating: 0, count: unique.count)
+        var oldFreq = [Int](repeating: 0, count: idCount)
+        var newFreq = [Int](repeating: 0, count: idCount)
         for id in oldIDs { oldFreq[id] += 1 }
         for id in newIDs { newFreq[id] += 1 }
 
@@ -429,7 +329,7 @@ public enum DiffEngine {
           var filteredRemoved = [Bool](repeating: false, count: filteredOldIDs.count)
           var filteredInserted = [Bool](repeating: false, count: filteredNewIDs.count)
           myersDiff(
-            filteredOldIDs, filteredNewIDs, idCount: unique.count,
+            filteredOldIDs, filteredNewIDs, idCount: idCount,
             removed: &filteredRemoved, inserted: &filteredInserted)
           for k in 0..<filteredOldIDs.count where filteredRemoved[k] {
             removed[filteredOldPos[k]] = true
@@ -457,12 +357,74 @@ public enum DiffEngine {
         }
       }
     }
-    let oldSuffixStart = old.count - suffix
-    let newSuffixStart = new.count - suffix
+    let oldSuffixStart = oldCount - suffix
+    let newSuffixStart = newCount - suffix
     for k in 0..<suffix {
       script.append(.keep(old: oldSuffixStart + k, new: newSuffixStart + k))
     }
     return script
+  }
+
+  private static func computeEdits(old: [[UInt8]], new: [[UInt8]], useHistogram: Bool) -> [Edit] {
+    var prefix = 0
+    let minCount = min(old.count, new.count)
+    while prefix < minCount && old[prefix] == new[prefix] {
+      prefix += 1
+    }
+    var suffix = 0
+    let maxSuffix = min(old.count - prefix, new.count - prefix)
+    while suffix < maxSuffix && old[old.count - 1 - suffix] == new[new.count - 1 - suffix] {
+      suffix += 1
+    }
+    let oldMidCount = old.count - prefix - suffix
+    let newMidCount = new.count - prefix - suffix
+    if oldMidCount == 0 || newMidCount == 0 {
+      return solveEdits(
+        oldIDs: [], newIDs: [], idCount: 0,
+        prefix: prefix, oldCount: old.count, newCount: new.count, suffix: suffix,
+        useHistogram: useHistogram)
+    }
+    // Intern middle byte strings into dense Int IDs via a flat open-addressed
+    // hash table so the diff operates on integers instead of byte arrays.
+    let total = oldMidCount + newMidCount
+    var capacity = 8
+    while capacity < total * 2 { capacity &*= 2 }
+    let mask = capacity - 1
+    var slots = [Int](repeating: -1, count: capacity)
+    var unique: [[UInt8]] = []
+    unique.reserveCapacity(total)
+    func intern(_ bytes: [UInt8]) -> Int {
+      var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+      for byte in bytes {
+        hash ^= UInt64(byte)
+        hash = hash &* 0x0000_0100_0000_01B3
+      }
+      var slot = Int(truncatingIfNeeded: hash) & mask
+      while true {
+        let existing = slots[slot]
+        if existing < 0 {
+          let id = unique.count
+          unique.append(bytes)
+          slots[slot] = id
+          return id
+        }
+        if unique[existing] == bytes {
+          return existing
+        }
+        slot = (slot + 1) & mask
+      }
+    }
+    var oldIDs: [Int] = []
+    oldIDs.reserveCapacity(oldMidCount)
+    for i in 0..<oldMidCount { oldIDs.append(intern(old[prefix + i])) }
+    var newIDs: [Int] = []
+    newIDs.reserveCapacity(newMidCount)
+    for j in 0..<newMidCount { newIDs.append(intern(new[prefix + j])) }
+
+    return solveEdits(
+      oldIDs: oldIDs, newIDs: newIDs, idCount: unique.count,
+      prefix: prefix, oldCount: old.count, newCount: new.count, suffix: suffix,
+      useHistogram: useHistogram)
   }
 
   // MARK: - Lines
@@ -572,8 +534,8 @@ public enum DiffEngine {
     let a = splitLines(old)
     let b = splitLines(new)
     return unified(
-      a, b, script: histogramEditsStrings(old: a, new: b), text: { $0 }, pairText: { $0 },
-      markup: markup, canReflow: { _, _ in true }
+      a, b, script: editsStrings(old: a, new: b), text: { $0 }, pairText: { $0 },
+      markup: markup, canReflow: { _, _ in true }, refinePair: nil
     ) { x, y in
       if let n = note(x, y) { return [n] }
       return []
@@ -586,13 +548,14 @@ public enum DiffEngine {
   public static func lines(old: [RenderedLine], new: [RenderedLine]) -> [Line<RenderedLine>] {
     unified(
       old, new,
-      keys: (old.map { $0.key }, new.map { $0.key }),
+      script: edits(old: old.map { $0.key }, new: new.map { $0.key }),
       text: { $0.text },
       pairText: { line in
         if line.hasFigure && line.text.utf8.isEmpty { return "\u{FFFC}" }
         return line.text
       },
-      canReflow: RenderedLine.canReflow
+      canReflow: RenderedLine.canReflow,
+      refinePair: refineRendered
     ) { x, y in
       var out: [Note] = []
       if x.hasFigure && y.hasFigure && x.figureGeometryKey != y.figureGeometryKey {
@@ -626,15 +589,15 @@ public enum DiffEngine {
     canReflow: ([C], [C]) -> Bool = { _, _ in true },
     notes: (C, C) -> [Note]
   ) -> [Line<C>] {
-    let script = histogramEdits(old: keys.0, new: keys.1)
+    let script = edits(old: keys.0, new: keys.1)
     if let pairText {
       return unified(
         a, b, script: script, text: text,
-        pairText: pairText, markup: markup, canReflow: canReflow, notes: notes)
+        pairText: pairText, markup: markup, canReflow: canReflow, refinePair: nil, notes: notes)
     }
     return unified(
       a, b, script: script, text: text,
-      pairText: text, markup: markup, canReflow: canReflow, notes: notes)
+      pairText: text, markup: markup, canReflow: canReflow, refinePair: nil, notes: notes)
   }
 
   private static func unified<C: Sendable>(
@@ -642,6 +605,7 @@ public enum DiffEngine {
     pairText: (C) -> String,
     markup: Bool = false,
     canReflow: ([C], [C]) -> Bool,
+    refinePair: ((C, C) -> (old: [DiffSegment], new: [DiffSegment]))?,
     notes: (C, C) -> [Note]
   ) -> [Line<C>] {
     var out: [Line<C>] = []
@@ -662,7 +626,12 @@ public enum DiffEngine {
         let n = notes(a[removed[k]], b[added[l]])
         oldNotes[k] = n
         newNotes[l] = n
-        let pair = refine(old: text(a[removed[k]]), new: text(b[added[l]]), markup: markup)
+        let pair: (old: [DiffSegment], new: [DiffSegment])
+        if let refinePair {
+          pair = refinePair(a[removed[k]], b[added[l]])
+        } else {
+          pair = refine(old: text(a[removed[k]]), new: text(b[added[l]]), markup: markup)
+        }
         oldSegments[k] = pair.old
         newSegments[l] = pair.new
       }
@@ -1441,7 +1410,7 @@ public enum DiffEngine {
       newSlices = slices
     }
 
-    let script = histogramEditsSlices(
+    let script = editsSlices(
       oldBytes: oldBytes, oldSlices: oldSlices, newBytes: newBytes, newSlices: newSlices)
     var diffs: [(Operation, String)] = []
     var activeOp: Operation? = nil
@@ -1485,6 +1454,264 @@ public enum DiffEngine {
     return markup
       ? balancedSlides(cleanupSemantic(merged(refineTagPairs(balancedSlides(merged(diffs))))))
       : cleanupSemantic(merged(diffs))
+  }
+
+  private struct RenderedUnit {
+    let start: Int
+    let end: Int
+    let hash: UInt64
+    let formulaKey: [UInt8]?
+  }
+
+  private static func editsRenderedUnits(
+    oldBytes: [UInt8],
+    oldUnits: [RenderedUnit],
+    newBytes: [UInt8],
+    newUnits: [RenderedUnit]
+  ) -> [Edit] {
+    func sameUnit(_ a: RenderedUnit, _ b: RenderedUnit, _ aBytes: [UInt8], _ bBytes: [UInt8]) -> Bool {
+      guard a.hash == b.hash else { return false }
+      switch (a.formulaKey, b.formulaKey) {
+      case (let aKey?, let bKey?): return aKey == bKey
+      case (nil, nil): return sliceEquals(aBytes, a.start, a.end, bBytes, b.start, b.end)
+      default: return false
+      }
+    }
+    var prefix = 0
+    let minCount = min(oldUnits.count, newUnits.count)
+    while prefix < minCount
+      && sameUnit(oldUnits[prefix], newUnits[prefix], oldBytes, newBytes)
+    {
+      prefix += 1
+    }
+    var suffix = 0
+    let maxSuffix = min(oldUnits.count - prefix, newUnits.count - prefix)
+    while suffix < maxSuffix
+      && sameUnit(
+        oldUnits[oldUnits.count - 1 - suffix], newUnits[newUnits.count - 1 - suffix],
+        oldBytes, newBytes)
+    {
+      suffix += 1
+    }
+    let oldMidCount = oldUnits.count - prefix - suffix
+    let newMidCount = newUnits.count - prefix - suffix
+    if oldMidCount == 0 || newMidCount == 0 {
+      return solveEdits(
+        oldIDs: [], newIDs: [], idCount: 0,
+        prefix: prefix, oldCount: oldUnits.count, newCount: newUnits.count, suffix: suffix,
+        useHistogram: false)
+    }
+    struct InternEntry {
+      let fromNew: Bool
+      let unit: RenderedUnit
+    }
+    let total = oldMidCount + newMidCount
+    var capacity = 8
+    while capacity < total * 2 { capacity &*= 2 }
+    let mask = capacity - 1
+    var slots = [Int](repeating: -1, count: capacity)
+    var unique: [InternEntry] = []
+    unique.reserveCapacity(total)
+    func intern(_ unit: RenderedUnit, fromNew: Bool) -> Int {
+      let targetBytes = fromNew ? newBytes : oldBytes
+      var slot = Int(truncatingIfNeeded: unit.hash) & mask
+      while true {
+        let existing = slots[slot]
+        if existing < 0 {
+          let id = unique.count
+          unique.append(InternEntry(fromNew: fromNew, unit: unit))
+          slots[slot] = id
+          return id
+        }
+        let entry = unique[existing]
+        let entryBytes = entry.fromNew ? newBytes : oldBytes
+        if sameUnit(entry.unit, unit, entryBytes, targetBytes) {
+          return existing
+        }
+        slot = (slot + 1) & mask
+      }
+    }
+    var oldIDs: [Int] = []
+    oldIDs.reserveCapacity(oldMidCount)
+    for i in 0..<oldMidCount { oldIDs.append(intern(oldUnits[prefix + i], fromNew: false)) }
+    var newIDs: [Int] = []
+    newIDs.reserveCapacity(newMidCount)
+    for j in 0..<newMidCount { newIDs.append(intern(newUnits[prefix + j], fromNew: true)) }
+
+    return solveEdits(
+      oldIDs: oldIDs, newIDs: newIDs, idCount: unique.count,
+      prefix: prefix, oldCount: oldUnits.count, newCount: newUnits.count, suffix: suffix,
+      useHistogram: false)
+  }
+
+  /// Refines a paired `(old, new)` rendered line while keeping every `.formula`
+  /// token atomic (`F24`). Whenever old and new formula tokens differ (in text
+  /// or style), the complete old formula span and complete new formula span are
+  /// marked `.changed` rather than partially matched as ordinary text.
+  static func refineRendered(old oldLine: RenderedLine, new newLine: RenderedLine) -> (
+    old: [DiffSegment], new: [DiffSegment]
+  ) {
+    if !oldLine.hasFormula && !newLine.hasFormula {
+      return refine(old: oldLine.text, new: newLine.text, markup: false)
+    }
+    var oldByteCount = 0
+    var oldOverflow = false
+    for token in oldLine.tokens {
+      let (sum, ov) = oldByteCount.addingReportingOverflow(token.text.utf8.count)
+      if ov { oldOverflow = true; break }
+      oldByteCount = sum
+    }
+    var newByteCount = 0
+    var newOverflow = false
+    for token in newLine.tokens {
+      let (sum, ov) = newByteCount.addingReportingOverflow(token.text.utf8.count)
+      if ov { newOverflow = true; break }
+      newByteCount = sum
+    }
+    let oldText = oldLine.text
+    let newText = newLine.text
+    if oldByteCount == 0 && newByteCount == 0 && !oldOverflow && !newOverflow {
+      return ([], [])
+    }
+    if oldByteCount == 0 && !oldOverflow {
+      return ([], [.changed(newText)])
+    }
+    if newByteCount == 0 && !newOverflow {
+      return ([.changed(oldText)], [])
+    }
+    let (combinedBytes, byteOverflow) = oldByteCount.addingReportingOverflow(newByteCount)
+    if oldOverflow || newOverflow || byteOverflow || combinedBytes > maxRefinementLineBytes {
+      return ([.changed(oldText)], [.changed(newText)])
+    }
+
+    func buildUnits(
+      _ line: RenderedLine, byteCount: Int, maxTokens: Int
+    ) -> (bytes: [UInt8], units: [RenderedUnit])? {
+      var bytes: [UInt8] = []
+      bytes.reserveCapacity(byteCount)
+      var units: [RenderedUnit] = []
+      var runBytes: [UInt8] = []
+      var runBase = 0
+
+      func flushRun() -> Bool {
+        guard !runBytes.isEmpty else { return true }
+        let remaining = maxTokens - units.count
+        guard remaining > 0 else { return false }
+        var slices: [TokenSlice] = []
+        guard
+          tokenizeSlices(
+            in: runBytes, from: 0, to: runBytes.count, maxTokens: remaining, into: &slices)
+        else {
+          return false
+        }
+        for slice in slices {
+          units.append(
+            RenderedUnit(
+              start: runBase + slice.start,
+              end: runBase + slice.end,
+              hash: slice.hash,
+              formulaKey: nil))
+        }
+        runBytes.removeAll(keepingCapacity: true)
+        return true
+      }
+
+      for token in line.tokens {
+        switch token.kind {
+        case .formula:
+          if !flushRun() { return nil }
+          let start = bytes.count
+          bytes.append(contentsOf: token.text.utf8)
+          let end = bytes.count
+          if end > start {
+            if units.count >= maxTokens { return nil }
+            let key = token.key
+            units.append(
+              RenderedUnit(
+                start: start,
+                end: end,
+                hash: fnv1aSlice(key, from: 0, to: key.count),
+                formulaKey: key))
+          }
+        case .text, .figure:
+          if runBytes.isEmpty { runBase = bytes.count }
+          let utf8 = token.text.utf8
+          bytes.append(contentsOf: utf8)
+          runBytes.append(contentsOf: utf8)
+        }
+      }
+      if !flushRun() { return nil }
+      return (bytes, units)
+    }
+
+    guard let oldBuilt = buildUnits(
+      oldLine, byteCount: oldByteCount, maxTokens: maxRefinementTokensPerPair)
+    else {
+      return ([.changed(oldText)], [.changed(newText)])
+    }
+    let remainingTokens = maxRefinementTokensPerPair - oldBuilt.units.count
+    guard let newBuilt = buildUnits(newLine, byteCount: newByteCount, maxTokens: remainingTokens)
+    else {
+      return ([.changed(oldText)], [.changed(newText)])
+    }
+
+    let script = editsRenderedUnits(
+      oldBytes: oldBuilt.bytes, oldUnits: oldBuilt.units,
+      newBytes: newBuilt.bytes, newUnits: newBuilt.units)
+    var diffs: [(Operation, String)] = []
+    var activeOp: Operation? = nil
+    var runStart = 0
+    var runEnd = 0
+    func flushRun() {
+      guard let op = activeOp else { return }
+      let source = (op == .insert) ? newBuilt.bytes : oldBuilt.bytes
+      if runEnd > runStart {
+        diffs.append((op, String(decoding: source[runStart..<runEnd], as: UTF8.self)))
+      }
+      activeOp = nil
+    }
+    for edit in script {
+      let op: Operation
+      let unit: RenderedUnit
+      switch edit {
+      case .keep(let i, _):
+        op = .equal
+        unit = oldBuilt.units[i]
+      case .delete(let i):
+        op = .delete
+        unit = oldBuilt.units[i]
+      case .insert(let j):
+        op = .insert
+        unit = newBuilt.units[j]
+      }
+      if activeOp == op && runEnd == unit.start {
+        runEnd = unit.end
+      } else {
+        flushRun()
+        activeOp = op
+        runStart = unit.start
+        runEnd = unit.end
+      }
+    }
+    flushRun()
+
+    var before: [DiffSegment] = []
+    var after: [DiffSegment] = []
+    for (operation, text) in cleanupSemantic(merged(diffs)) {
+      switch operation {
+      case .equal:
+        append(.unchanged(text), to: &before)
+        append(.unchanged(text), to: &after)
+      case .delete:
+        append(.changed(text), to: &before)
+      case .insert:
+        append(.changed(text), to: &after)
+      }
+    }
+    return (
+      coalescingSplitGraphemeBoundaries(before, in: oldText),
+      coalescingSplitGraphemeBoundaries(after, in: newText)
+    )
   }
 
   /// One step of a diff as diff-match-patch writes it.
@@ -2472,6 +2699,38 @@ public enum DiffEngine {
   /// 3. Enforces a measurable work budget and uses an explicit worklist (O(1)
   ///    call-stack depth, pure flat arrays, Embedded Swift safe).
   private static let histogramMaxOccurrences = 64
+  static let minHistogramWorkBudget: Int64 = 8_192
+  static let maxHistogramWorkBudget: Int64 = 64_000_000
+
+  /// Computes the bounded histogram work budget in checked `Int64`, saturating
+  /// at `maxHistogramWorkBudget` so spans >= 33,554,432 never trap on WASI32 (`F23`).
+  static func histogramWorkBudget(oldLen: Int, newLen: Int) -> Int64 {
+    let safeOld = oldLen > 0 ? Int64(oldLen) : 0
+    let safeNew = newLen > 0 ? Int64(newLen) : 0
+    let (span, spanOverflow) = safeOld.addingReportingOverflow(safeNew)
+    if spanOverflow { return maxHistogramWorkBudget }
+    let (scaled, mulOverflow) = span.multipliedReportingOverflow(by: 64)
+    if mulOverflow || scaled > maxHistogramWorkBudget { return maxHistogramWorkBudget }
+    return max(minHistogramWorkBudget, scaled)
+  }
+
+  @inline(__always)
+  private static func histogramSpan(_ aStart: Int, _ aEnd: Int, _ bStart: Int, _ bEnd: Int) -> Int64 {
+    let oldSpan = aEnd > aStart ? Int64(aEnd - aStart) : 0
+    let newSpan = bEnd > bStart ? Int64(bEnd - bStart) : 0
+    let (span, overflow) = oldSpan.addingReportingOverflow(newSpan)
+    return overflow ? Int64.max : span
+  }
+
+  @inline(__always)
+  private static func consumeHistogramWork(_ budget: inout Int64, by amount: Int64) -> Bool {
+    if amount < 0 || amount > budget {
+      budget = -1
+      return false
+    }
+    budget -= amount
+    return true
+  }
 
   private static func histogramDiff(
     _ oldIDs: [Int], _ initialA0: Int, _ initialA1: Int,
@@ -2485,8 +2744,8 @@ public enum DiffEngine {
     var head = [Int](repeating: -1, count: idCount)
     var nextPos = [Int](repeating: -1, count: oldIDs.count)
     var stack: [(a0: Int, a1: Int, b0: Int, b1: Int)] = [(initialA0, initialA1, initialB0, initialB1)]
-    let initialSpan = (initialA1 - initialA0) + (initialB1 - initialB0)
-    var workBudget = max(8_192, initialSpan * 64)
+    var workBudget = histogramWorkBudget(
+      oldLen: initialA1 - initialA0, newLen: initialB1 - initialB0)
 
     while let range = stack.popLast() {
       var aStart = range.a0
@@ -2509,9 +2768,8 @@ public enum DiffEngine {
         for i in aStart..<aEnd { removed[i] = true }
         continue
       }
-      let span = (aEnd - aStart) + (bEnd - bStart)
-      workBudget -= span
-      if workBudget < 0 {
+      let span = histogramSpan(aStart, aEnd, bStart, bEnd)
+      if !consumeHistogramWork(&workBudget, by: span) {
         for i in aStart..<aEnd { removed[i] = true }
         for j in bStart..<bEnd { inserted[j] = true }
         continue
@@ -2642,9 +2900,9 @@ public enum DiffEngine {
         // Push the largest gap first so stack depth stays bounded.
         if !gaps.isEmpty {
           var maxIdx = 0
-          var maxSize = (gaps[0].a1 - gaps[0].a0) + (gaps[0].b1 - gaps[0].b0)
+          var maxSize = histogramSpan(gaps[0].a0, gaps[0].a1, gaps[0].b0, gaps[0].b1)
           for g in 1..<gaps.count {
-            let sz = (gaps[g].a1 - gaps[g].a0) + (gaps[g].b1 - gaps[g].b0)
+            let sz = histogramSpan(gaps[g].a0, gaps[g].a1, gaps[g].b0, gaps[g].b1)
             if sz > maxSize {
               maxSize = sz
               maxIdx = g
@@ -2668,14 +2926,16 @@ public enum DiffEngine {
       var bestA = -1
       var bestB = -1
       var j = bStart
-      while j < bEnd {
+      while j < bEnd && workBudget >= 0 {
         let id = newIDs[j]
         let freq = counts[id]
         if freq > 0 && freq <= histogramMaxOccurrences && freq <= bestFreq {
           var pos = head[id]
           var nextJ = j + 1
           while pos >= 0 {
-            workBudget -= 1
+            if !consumeHistogramWork(&workBudget, by: 1) {
+              break
+            }
             var la = pos
             var lb = j
             var minFreq = freq
@@ -2724,7 +2984,7 @@ public enum DiffEngine {
         counts[id] = 0
         head[id] = -1
       }
-      if bestLen > 0 {
+      if workBudget >= 0 && bestLen > 0 {
         let leftA0 = aStart
         let leftA1 = bestA
         let leftB0 = bStart
@@ -2733,8 +2993,8 @@ public enum DiffEngine {
         let rightA1 = aEnd
         let rightB0 = bestB + bestLen
         let rightB1 = bEnd
-        let leftSize = (leftA1 - leftA0) + (leftB1 - leftB0)
-        let rightSize = (rightA1 - rightA0) + (rightB1 - rightB0)
+        let leftSize = histogramSpan(leftA0, leftA1, leftB0, leftB1)
+        let rightSize = histogramSpan(rightA0, rightA1, rightB0, rightB1)
         // Push the larger subproblem first so stack depth stays O(log N).
         if leftSize >= rightSize {
           if leftSize > 0 { stack.append((leftA0, leftA1, leftB0, leftB1)) }
@@ -2744,7 +3004,7 @@ public enum DiffEngine {
           if leftSize > 0 { stack.append((leftA0, leftA1, leftB0, leftB1)) }
         }
       } else {
-        // Every common element exceeded `histogramMaxOccurrences`; finish cleanly.
+        // Every common element exceeded `histogramMaxOccurrences` or work budget ran out; finish cleanly.
         for i in aStart..<aEnd { removed[i] = true }
         for j in bStart..<bEnd { inserted[j] = true }
       }
@@ -3189,6 +3449,13 @@ public enum DiffEngine {
       }
     }
 
+    var hasFormula: Bool {
+      tokens.contains { token in
+        if case .formula = token.kind { return true }
+        return false
+      }
+    }
+
     /// Byte-exact length-prefixed encoding of every `.figure` token's geometry
     /// (`style`), compared to verify whether figure regions actually changed.
     var figureGeometryKey: [UInt8] {
@@ -3265,12 +3532,16 @@ public enum DiffEngine {
     }
 
     /// Block-level structural fingerprint capturing every non-whitespace
-    /// presentation fact across a run of rendered lines: figure regions,
-    /// atomic formulas, non-space text styling, and explicitly styled spaces (`F26`).
+    /// presentation fact across a run of rendered lines: block boundaries and
+    /// role transitions (`F22`), figure regions, atomic formulas, non-space
+    /// text styling, and explicitly styled spaces (`F26`).
     private static func structuralBlockSignature(_ lines: [RenderedLine]) -> [UInt8] {
       var bytes: [UInt8] = []
       var activeTextStyle: [String]? = nil
       var activeTextNonSpace: [UInt8] = []
+      var blockBoundaryIndex = 0
+      var hasPreviousRole = false
+      var previousRole = ""
 
       func flushTextRun() {
         guard let style = activeTextStyle else { return }
@@ -3285,7 +3556,21 @@ public enum DiffEngine {
         activeTextNonSpace.removeAll(keepingCapacity: true)
       }
 
+      func emitBlockBoundary(opensBlock: Bool, role: String) {
+        flushTextRun()
+        bytes.append(5)
+        DiffEngine.appendVarint(blockBoundaryIndex, to: &bytes)
+        bytes.append(opensBlock ? 1 : 0)
+        DiffEngine.appendLengthPrefixed(role, to: &bytes)
+        blockBoundaryIndex += 1
+        hasPreviousRole = true
+        previousRole = role
+      }
+
       for line in lines {
+        if !hasPreviousRole || line.opensBlock || !DiffEngine.same(line.role, previousRole) {
+          emitBlockBoundary(opensBlock: line.opensBlock, role: line.role)
+        }
         for token in line.tokens {
           switch token.kind {
           case .figure:
