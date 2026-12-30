@@ -40,7 +40,7 @@ public enum DiffEngine {
   /// divide-and-conquer (falling back to bounded histogram partitioning only
   /// if a pathological input exceeds the Myers step budget).
   public static func edits(old: [[UInt8]], new: [[UInt8]]) -> [Edit] {
-    computeEdits(old: old, new: new, useHistogram: false)
+    computeEdits(old: old, new: new, useHistogram: false, bytes: { $0 })
   }
 
   /// Maximum combined UTF-8 byte length of a paired `(old, new)` line refined
@@ -62,72 +62,6 @@ public enum DiffEngine {
     let start: Int
     let end: Int
     let hash: UInt64
-  }
-
-  /// Budgeted Myers edit script directly over `[String]` lines without
-  /// materializing per-line `[UInt8]` copies, falling back to bounded histogram
-  /// only if the Myers work budget is exhausted.
-  private static func editsStrings(old: [String], new: [String]) -> [Edit] {
-    var prefix = 0
-    let minCount = min(old.count, new.count)
-    while prefix < minCount && same(old[prefix], new[prefix]) {
-      prefix += 1
-    }
-    var suffix = 0
-    let maxSuffix = min(old.count - prefix, new.count - prefix)
-    while suffix < maxSuffix && same(old[old.count - 1 - suffix], new[new.count - 1 - suffix]) {
-      suffix += 1
-    }
-    let oldMidCount = old.count - prefix - suffix
-    let newMidCount = new.count - prefix - suffix
-    if oldMidCount == 0 || newMidCount == 0 {
-      return solveEdits(
-        oldIDs: [], newIDs: [], idCount: 0,
-        prefix: prefix, oldCount: old.count, newCount: new.count, suffix: suffix,
-        useHistogram: false)
-    }
-    let total = oldMidCount + newMidCount
-    var capacity = 8
-    while capacity < total * 2 { capacity &*= 2 }
-    let mask = capacity - 1
-    var slots = [Int](repeating: -1, count: capacity)
-    var unique: [String] = []
-    var uniqueHashes: [UInt64] = []
-    unique.reserveCapacity(total)
-    uniqueHashes.reserveCapacity(total)
-    func intern(_ text: String) -> Int {
-      var hash: UInt64 = 0xcbf2_9ce4_8422_2325
-      for byte in text.utf8 {
-        hash ^= UInt64(byte)
-        hash = hash &* 0x0000_0100_0000_01B3
-      }
-      var slot = Int(truncatingIfNeeded: hash) & mask
-      while true {
-        let existing = slots[slot]
-        if existing < 0 {
-          let id = unique.count
-          unique.append(text)
-          uniqueHashes.append(hash)
-          slots[slot] = id
-          return id
-        }
-        if uniqueHashes[existing] == hash && same(unique[existing], text) {
-          return existing
-        }
-        slot = (slot + 1) & mask
-      }
-    }
-    var oldIDs: [Int] = []
-    oldIDs.reserveCapacity(oldMidCount)
-    for i in 0..<oldMidCount { oldIDs.append(intern(old[prefix + i])) }
-    var newIDs: [Int] = []
-    newIDs.reserveCapacity(newMidCount)
-    for j in 0..<newMidCount { newIDs.append(intern(new[prefix + j])) }
-
-    return solveEdits(
-      oldIDs: oldIDs, newIDs: newIDs, idCount: unique.count,
-      prefix: prefix, oldCount: old.count, newCount: new.count, suffix: suffix,
-      useHistogram: false)
   }
 
   @inline(__always)
@@ -203,7 +137,7 @@ public enum DiffEngine {
     }
     let total = oldMidCount + newMidCount
     var capacity = 8
-    while capacity < total * 2 { capacity &*= 2 }
+    while capacity < total * 2 { capacity *= 2 }
     let mask = capacity - 1
     var slots = [Int](repeating: -1, count: capacity)
     var unique: [InternEntry] = []
@@ -247,7 +181,7 @@ public enum DiffEngine {
   /// O(N log N) patience LIS alignment of unique anchors, balanced midpoint
   /// tie-breaking, and a measurable work budget.
   static func histogramEdits(old: [[UInt8]], new: [[UInt8]]) -> [Edit] {
-    computeEdits(old: old, new: new, useHistogram: true)
+    computeEdits(old: old, new: new, useHistogram: true, bytes: { $0 })
   }
 
   private static func solveEdits(
@@ -260,21 +194,20 @@ public enum DiffEngine {
     suffix: Int,
     useHistogram: Bool
   ) -> [Edit] {
-    let oldMidCount = oldIDs.count
-    let newMidCount = newIDs.count
+    // One-sided changes skip interning entirely, so both ID buffers are empty.
+    let oldMidCount = oldCount - prefix - suffix
+    let newMidCount = newCount - prefix - suffix
     var script: [Edit] = []
     script.reserveCapacity(oldCount + newCount - prefix - suffix)
     for i in 0..<prefix {
       script.append(.keep(old: i, new: i))
     }
     if oldMidCount == 0 {
-      let midCount = newCount - prefix - suffix
-      for j in 0..<midCount {
+      for j in 0..<newMidCount {
         script.append(.insert(new: prefix + j))
       }
     } else if newMidCount == 0 {
-      let midCount = oldCount - prefix - suffix
-      for i in 0..<midCount {
+      for i in 0..<oldMidCount {
         script.append(.delete(old: prefix + i))
       }
     } else {
@@ -365,64 +298,54 @@ public enum DiffEngine {
     return script
   }
 
-  private static func computeEdits(old: [[UInt8]], new: [[UInt8]], useHistogram: Bool) -> [Edit] {
+  /// Intern the unbounded line inputs by sorting positions. Unlike a linear
+  /// probe table, a set of colliding hashes cannot force quadratic probing.
+  /// The ordering is over raw bytes, including for source String.UTF8View.
+  private static func computeEdits<Element, Bytes: Collection>(
+    old: [Element], new: [Element], useHistogram: Bool, bytes: (Element) -> Bytes
+  ) -> [Edit] where Bytes.Element == UInt8 {
     var prefix = 0
     let minCount = min(old.count, new.count)
-    while prefix < minCount && old[prefix] == new[prefix] {
+    while prefix < minCount && bytes(old[prefix]).elementsEqual(bytes(new[prefix])) {
       prefix += 1
     }
     var suffix = 0
-    let maxSuffix = min(old.count - prefix, new.count - prefix)
-    while suffix < maxSuffix && old[old.count - 1 - suffix] == new[new.count - 1 - suffix] {
+    while suffix < minCount - prefix
+      && bytes(old[old.count - 1 - suffix]).elementsEqual(bytes(new[new.count - 1 - suffix]))
+    {
       suffix += 1
     }
-    let oldMidCount = old.count - prefix - suffix
-    let newMidCount = new.count - prefix - suffix
-    if oldMidCount == 0 || newMidCount == 0 {
+    let n = old.count - prefix - suffix
+    let m = new.count - prefix - suffix
+    if n == 0 || m == 0 {
       return solveEdits(
         oldIDs: [], newIDs: [], idCount: 0,
         prefix: prefix, oldCount: old.count, newCount: new.count, suffix: suffix,
         useHistogram: useHistogram)
     }
-    // Intern middle byte strings into dense Int IDs via a flat open-addressed
-    // hash table so the diff operates on integers instead of byte arrays.
-    let total = oldMidCount + newMidCount
-    var capacity = 8
-    while capacity < total * 2 { capacity &*= 2 }
-    let mask = capacity - 1
-    var slots = [Int](repeating: -1, count: capacity)
-    var unique: [[UInt8]] = []
-    unique.reserveCapacity(total)
-    func intern(_ bytes: [UInt8]) -> Int {
-      var hash: UInt64 = 0xcbf2_9ce4_8422_2325
-      for byte in bytes {
-        hash ^= UInt64(byte)
-        hash = hash &* 0x0000_0100_0000_01B3
-      }
-      var slot = Int(truncatingIfNeeded: hash) & mask
-      while true {
-        let existing = slots[slot]
-        if existing < 0 {
-          let id = unique.count
-          unique.append(bytes)
-          slots[slot] = id
-          return id
+
+    func key(_ i: Int) -> Bytes {
+      i < n ? bytes(old[prefix + i]) : bytes(new[prefix + (i - n)])
+    }
+    var oldIDs = [Int](repeating: 0, count: n)
+    var newIDs = [Int](repeating: 0, count: m)
+    var idCount = 0
+    do {
+      var order = Array(0..<(n + m))
+      order.sort { key($0).lexicographicallyPrecedes(key($1)) }
+      var previous = order[0]
+      for i in order {
+        if idCount == 0 || !key(i).elementsEqual(key(previous)) { idCount += 1 }
+        if i < n {
+          oldIDs[i] = idCount - 1
+        } else {
+          newIDs[i - n] = idCount - 1
         }
-        if unique[existing] == bytes {
-          return existing
-        }
-        slot = (slot + 1) & mask
+        previous = i
       }
     }
-    var oldIDs: [Int] = []
-    oldIDs.reserveCapacity(oldMidCount)
-    for i in 0..<oldMidCount { oldIDs.append(intern(old[prefix + i])) }
-    var newIDs: [Int] = []
-    newIDs.reserveCapacity(newMidCount)
-    for j in 0..<newMidCount { newIDs.append(intern(new[prefix + j])) }
-
     return solveEdits(
-      oldIDs: oldIDs, newIDs: newIDs, idCount: unique.count,
+      oldIDs: oldIDs, newIDs: newIDs, idCount: idCount,
       prefix: prefix, oldCount: old.count, newCount: new.count, suffix: suffix,
       useHistogram: useHistogram)
   }
@@ -534,8 +457,8 @@ public enum DiffEngine {
     let a = splitLines(old)
     let b = splitLines(new)
     return unified(
-      a, b, script: editsStrings(old: a, new: b), text: { $0 }, pairText: { $0 },
-      markup: markup, canReflow: { _, _ in true }, refinePair: nil
+      a, b, script: computeEdits(old: a, new: b, useHistogram: false, bytes: { $0.utf8 }),
+      text: { $0 }, pairText: { $0 }, markup: markup, canReflow: { _, _ in true }, refinePair: nil
     ) { x, y in
       if let n = note(x, y) { return [n] }
       return []
@@ -555,6 +478,7 @@ public enum DiffEngine {
         return line.text
       },
       canReflow: RenderedLine.canReflow,
+      formulaRanges: RenderedLine.formulaRanges,
       refinePair: refineRendered
     ) { x, y in
       var out: [Note] = []
@@ -570,10 +494,12 @@ public enum DiffEngine {
           out.append(.breakKind)
         }
       }
-      if !same(x.text, y.text) {
-        if let textNote = note(x.text, y.text) {
-          out.append(textNote)
-        }
+      // A change inside an atomic formula is a formula edit, even if the
+      // concatenated text differs only in whitespace or a look-alike scalar.
+      let before = x.text
+      let after = y.text
+      if !same(before, after), x.sameFormulas(as: y), let textNote = note(before, after) {
+        out.append(textNote)
       }
       return out
     }
@@ -605,6 +531,7 @@ public enum DiffEngine {
     pairText: (C) -> String,
     markup: Bool = false,
     canReflow: ([C], [C]) -> Bool,
+    formulaRanges: ([C]) -> [Range<Int>] = { _ in [] },
     refinePair: ((C, C) -> (old: [DiffSegment], new: [DiffSegment]))?,
     notes: (C, C) -> [Note]
   ) -> [Line<C>] {
@@ -612,6 +539,22 @@ public enum DiffEngine {
     var removed: [Int] = []
     var added: [Int] = []
     func flush() {
+      guard !removed.isEmpty || !added.isEmpty else { return }
+      if removed.isEmpty || added.isEmpty {
+        for i in removed {
+          out.append(Line(
+            kind: .removed, content: a[i], segments: [.changed(text(a[i]))],
+            oldNumber: i + 1, newNumber: nil))
+        }
+        for j in added {
+          out.append(Line(
+            kind: .inserted, content: b[j], segments: [.changed(text(b[j]))],
+            oldNumber: nil, newNumber: j + 1))
+        }
+        removed = []
+        added = []
+        return
+      }
       if let block = reflowed() {
         out += block
         removed = []
@@ -656,8 +599,11 @@ public enum DiffEngine {
     /// out are marked. Nil for any other change, whose lines are paired one
     /// by one.
     func reflowed() -> [Line<C>]? {
-      guard !removed.isEmpty, !added.isEmpty else { return nil }
-      var combinedBytes = 0
+      // Include inserted LF separators before materializing large blank blocks.
+      guard removed.count - 1 <= maxRefinementLineBytes,
+        added.count - 1 <= maxRefinementLineBytes - (removed.count - 1)
+      else { return nil }
+      var combinedBytes = (removed.count - 1) + (added.count - 1)
       for idx in removed {
         let (sum, ov) = combinedBytes.addingReportingOverflow(text(a[idx]).utf8.count)
         if ov || sum > maxRefinementLineBytes { return nil }
@@ -677,7 +623,19 @@ public enum DiffEngine {
       let removedItems = removed.map { a[$0] }
       let addedItems = added.map { b[$0] }
       guard canReflow(removedItems, addedItems) else { return nil }
-      let pair = refine(old: before, new: after, markup: markup)
+      let pair: (old: [DiffSegment], new: [DiffSegment])
+      if markup {
+        // Comments, CDATA and declarations remain atomic even when only
+        // their internal whitespace changed.
+        pair = refine(old: before, new: after, markup: true)
+      } else {
+        let oldBytes = Array(before.utf8)
+        let newBytes = Array(after.utf8)
+        let oldSpaces = spacingRuns(oldBytes, formulas: formulaRanges(removedItems))
+        let newSpaces = spacingRuns(newBytes, formulas: formulaRanges(addedItems))
+        pair = (markSpacing(oldBytes, oldSpaces, against: newBytes, newSpaces),
+                markSpacing(newBytes, newSpaces, against: oldBytes, oldSpaces))
+      }
       let oldLines = Self.split(pair.old)
       let newLines = Self.split(pair.new)
       guard oldLines.count == removed.count, newLines.count == added.count else { return nil }
@@ -939,9 +897,6 @@ public enum DiffEngine {
 
     if markup {
       let basePrefix = step(fnvOffset, 0)
-      let n = bytes.count
-      var runStart = 0
-      var i = 0
 
       func emitMarkupToken(_ tokStart: Int, _ tokEnd: Int) -> Bool {
         guard !isSpaceSlice(in: bytes, from: tokStart, to: tokEnd) else { return true }
@@ -958,126 +913,10 @@ public enum DiffEngine {
         return true
       }
 
-      while i < n {
-        guard bytes[i] == 0x3C else {
-          i += 1
-          continue
-        }
-        if i > runStart {
-          if !emitPlainTokens(from: runStart, to: i, prefixState: basePrefix, skipTagPunct: false) {
-            return nil
-          }
-        }
-        let tagStart = i
-
-        if i + 3 < n && bytes[i + 1] == 0x21 && bytes[i + 2] == 0x2D && bytes[i + 3] == 0x2D {
-          var j = i + 4
-          var closed = false
-          while j + 2 < n {
-            if bytes[j] == 0x2D && bytes[j + 1] == 0x2D && bytes[j + 2] == 0x3E {
-              j += 3
-              closed = true
-              break
-            }
-            j += 1
-          }
-          if closed {
-            if !emitMarkupToken(tagStart, j) { return nil }
-            i = j
-            runStart = j
-            continue
-          }
-          if !emitPlainTokens(from: tagStart, to: n, prefixState: basePrefix, skipTagPunct: false) {
-            return nil
-          }
-          out.sort()
-          return out
-        }
-
-        if i + 8 < n && bytes[i + 1] == 0x21 && bytes[i + 2] == 0x5B && bytes[i + 3] == 0x43
-          && bytes[i + 4] == 0x44 && bytes[i + 5] == 0x41 && bytes[i + 6] == 0x54
-          && bytes[i + 7] == 0x41 && bytes[i + 8] == 0x5B
-        {
-          var j = i + 9
-          var closed = false
-          while j + 2 < n {
-            if bytes[j] == 0x5D && bytes[j + 1] == 0x5D && bytes[j + 2] == 0x3E {
-              j += 3
-              closed = true
-              break
-            }
-            j += 1
-          }
-          if closed {
-            if !emitMarkupToken(tagStart, j) { return nil }
-            i = j
-            runStart = j
-            continue
-          }
-          if !emitPlainTokens(from: tagStart, to: n, prefixState: basePrefix, skipTagPunct: false) {
-            return nil
-          }
-          out.sort()
-          return out
-        }
-
-        if i + 1 < n && bytes[i + 1] == 0x3F {
-          var j = i + 2
-          var closed = false
-          while j + 1 < n {
-            if bytes[j] == 0x3F && bytes[j + 1] == 0x3E {
-              j += 2
-              closed = true
-              break
-            }
-            j += 1
-          }
-          if closed {
-            if !emitMarkupToken(tagStart, j) { return nil }
-            i = j
-            runStart = j
-            continue
-          }
-          if !emitPlainTokens(from: tagStart, to: n, prefixState: basePrefix, skipTagPunct: false) {
-            return nil
-          }
-          out.sort()
-          return out
-        }
-
-        var j = i + 1
-        var quote: UInt8 = 0
-        var closed = false
-        while j < n {
-          let b = bytes[j]
-          if quote != 0 {
-            if b == quote { quote = 0 }
-          } else if b == 0x22 || b == 0x27 {
-            quote = b
-          } else if b == 0x3E {
-            j += 1
-            closed = true
-            break
-          }
-          j += 1
-        }
-        if closed {
-          if !emitMarkupToken(tagStart, j) { return nil }
-          i = j
-          runStart = j
-        } else {
-          if !emitPlainTokens(from: tagStart, to: n, prefixState: basePrefix, skipTagPunct: false) {
-            return nil
-          }
-          out.sort()
-          return out
-        }
-      }
-      if n > runStart {
-        if !emitPlainTokens(from: runStart, to: n, prefixState: basePrefix, skipTagPunct: false) {
-          return nil
-        }
-      }
+      guard scanMarkup(in: bytes, tags: true, emit: { start, end, atomic in
+        if atomic { return emitMarkupToken(start, end) }
+        return emitPlainTokens(from: start, to: end, prefixState: basePrefix, skipTagPunct: false)
+      }) else { return nil }
     } else {
       if !emitPlainTokens(from: 0, to: bytes.count, prefixState: fnvOffset, skipTagPunct: false) {
         return nil
@@ -1106,6 +945,91 @@ public enum DiffEngine {
       }
     }
     return Double(2 * shared) / Double(a.count + b.count)
+  }
+
+  /// In a reflow the non-space bytes already match. Identify each gap by the
+  /// number of those bytes preceding it. Separate breaks from indentation so
+  /// changing one cannot highlight the other or a short intervening word.
+  private struct SpacingRun {
+    let position: Int
+    let lineInGap: Int
+    let isBreak: Bool
+    var range: Range<Int>
+
+    func precedes(_ other: SpacingRun) -> Bool {
+      if position != other.position { return position < other.position }
+      if lineInGap != other.lineInGap { return lineInGap < other.lineInGap }
+      return !isBreak && other.isBreak
+    }
+  }
+
+  private static func spacingRuns(_ bytes: [UInt8], formulas: [Range<Int>]) -> [SpacingRun] {
+    var runs: [SpacingRun] = []
+    var position = 0
+    var lineInGap = 0
+    var formula = 0
+    var i = 0
+    while i < bytes.count {
+      let end = nextGraphemeClusterEnd(in: bytes, from: i)
+      while formula < formulas.count && formulas[formula].upperBound <= i { formula += 1 }
+      let insideFormula = formula < formulas.count && formulas[formula].lowerBound < end
+      if !insideFormula, case .space = clusterClass(in: bytes, from: i, to: end) {
+        let isBreak = bytes[end - 1] == 0x0A
+        if !isBreak, let last = runs.last, !last.isBreak, last.range.upperBound == i {
+          runs[runs.count - 1].range = last.range.lowerBound..<end
+        } else {
+          runs.append(SpacingRun(
+            position: position, lineInGap: lineInGap, isBreak: isBreak, range: i..<end))
+        }
+        if isBreak { lineInGap += 1 }
+      } else {
+        position += end - i
+        lineInGap = 0
+      }
+      i = end
+    }
+    return runs
+  }
+
+  private static func markSpacing(
+    _ bytes: [UInt8], _ runs: [SpacingRun], against other: [UInt8], _ counterparts: [SpacingRun]
+  ) -> [DiffSegment] {
+    var j = 0
+    var changes: [Range<Int>] = []
+    for run in runs {
+      while j < counterparts.count && counterparts[j].precedes(run) { j += 1 }
+      if j < counterparts.count, !run.precedes(counterparts[j]),
+        bytes[run.range].elementsEqual(other[counterparts[j].range])
+      {
+        continue
+      }
+      recordChange(run.range, in: &changes)
+    }
+    return markedRanges(changes, in: bytes)
+  }
+
+  private static func recordChange(_ range: Range<Int>, in changes: inout [Range<Int>]) {
+    guard !range.isEmpty else { return }
+    if let last = changes.last, last.upperBound == range.lowerBound {
+      changes[changes.count - 1] = last.lowerBound..<range.upperBound
+    } else {
+      changes.append(range)
+    }
+  }
+
+  /// Decode each contiguous stretch once, even for thousands of adjacent changes.
+  private static func markedRanges(_ changes: [Range<Int>], in bytes: [UInt8]) -> [DiffSegment] {
+    var segments: [DiffSegment] = []
+    var start = 0
+    for change in changes {
+      if start < change.lowerBound {
+        segments.append(.unchanged(String(decoding: bytes[start..<change.lowerBound], as: UTF8.self)))
+      }
+      segments.append(.changed(String(decoding: bytes[change], as: UTF8.self)))
+      start = change.upperBound
+    }
+    if start < bytes.count { segments.append(.unchanged(String(decoding: bytes[start...], as: UTF8.self))) }
+    return segments
   }
 
   /// A block's segments, split back into its lines at its line feeds: each
@@ -1220,8 +1144,8 @@ public enum DiffEngine {
       }
     }
     return (
-      coalescingSplitGraphemeBoundaries(before, in: old),
-      coalescingSplitGraphemeBoundaries(after, in: new)
+      coalescingSplitGraphemeBoundaries(before, in: old, markup: markup),
+      coalescingSplitGraphemeBoundaries(after, in: new, markup: markup)
     )
   }
 
@@ -1232,7 +1156,9 @@ public enum DiffEngine {
   /// reconstruction. Pure UTF-8 byte arithmetic (Embedded Swift / WASM safe).
   private static func coalescingSplitGraphemeBoundaries(
     _ segments: [DiffSegment],
-    in original: String
+    in original: String,
+    atomicRanges: [Range<Int>] = [],
+    markup: Bool = false
   ) -> [DiffSegment] {
     guard segments.count > 1 else { return segments }
     let bytes = Array(original.utf8)
@@ -1274,6 +1200,14 @@ public enum DiffEngine {
     var out: [DiffSegment] = []
     out.reserveCapacity(segments.count)
     var segIdx = 0
+    var protected = atomicRanges
+    if markup {
+      scanMarkup(in: bytes, tags: false) { start, end, reference in
+        if reference { protected.append(start..<end) }
+        return true
+      }
+    }
+    var atomicIndex = 0
     var cStart = 0
     var runStart = 0
     var runChanged = false
@@ -1281,7 +1215,14 @@ public enum DiffEngine {
     var changedAnyBoundary = false
 
     while cStart < n {
-      let cEnd = nextGraphemeClusterEnd(in: bytes, from: cStart)
+      // A cluster straddling a formula or entity boundary couples the two.
+      // Extend through the entire connected span before deciding its fate.
+      var cEnd = nextGraphemeClusterEnd(in: bytes, from: cStart)
+      while atomicIndex < protected.count && protected[atomicIndex].lowerBound < cEnd {
+        let end = protected[atomicIndex].upperBound
+        while cEnd < end { cEnd = nextGraphemeClusterEnd(in: bytes, from: cEnd) }
+        atomicIndex += 1
+      }
       while segIdx < segEnds.count && segEnds[segIdx] <= cStart {
         segIdx += 1
       }
@@ -1358,7 +1299,9 @@ public enum DiffEngine {
   /// `maxRefinementTokensPerPair` during streaming source-backed tokenization,
   /// returning coarse whole-line removed/inserted segments before any intern
   /// table or diff array allocation when either budget is exceeded.
-  static func operations(old: String, new: String, markup: Bool) -> [(Operation, String)] {
+  static func operations(
+    old: String, new: String, markup: Bool, insideTag: Bool = false
+  ) -> [(Operation, String)] {
     let oldByteCount = old.utf8.count
     let newByteCount = new.utf8.count
     if oldByteCount == 0 && newByteCount == 0 { return [] }
@@ -1371,44 +1314,20 @@ public enum DiffEngine {
       return coarseOperations(old: old, new: new)
     }
 
+    func slices(in bytes: [UInt8], limit: Int) -> [TokenSlice]? {
+      if markup || insideTag {
+        return markupTokenSlices(in: bytes, maxTokens: limit, tags: markup)
+      }
+      var out: [TokenSlice] = []
+      guard tokenizeSlices(in: bytes, from: 0, to: bytes.count, maxTokens: limit, into: &out)
+      else { return nil }
+      return out
+    }
     let oldBytes = Array(old.utf8)
-    let oldSlices: [TokenSlice]
-    if markup {
-      guard let slices = markupTokenSlices(in: oldBytes, maxTokens: maxRefinementTokensPerPair) else {
-        return coarseOperations(old: old, new: new)
-      }
-      oldSlices = slices
-    } else {
-      var slices: [TokenSlice] = []
-      guard
-        tokenizeSlices(
-          in: oldBytes, from: 0, to: oldBytes.count, maxTokens: maxRefinementTokensPerPair,
-          into: &slices)
-      else {
-        return coarseOperations(old: old, new: new)
-      }
-      oldSlices = slices
-    }
-
-    let remainingTokenBudget = maxRefinementTokensPerPair - oldSlices.count
     let newBytes = Array(new.utf8)
-    let newSlices: [TokenSlice]
-    if markup {
-      guard let slices = markupTokenSlices(in: newBytes, maxTokens: remainingTokenBudget) else {
-        return coarseOperations(old: old, new: new)
-      }
-      newSlices = slices
-    } else {
-      var slices: [TokenSlice] = []
-      guard
-        tokenizeSlices(
-          in: newBytes, from: 0, to: newBytes.count, maxTokens: remainingTokenBudget,
-          into: &slices)
-      else {
-        return coarseOperations(old: old, new: new)
-      }
-      newSlices = slices
-    }
+    guard let oldSlices = slices(in: oldBytes, limit: maxRefinementTokensPerPair),
+      let newSlices = slices(in: newBytes, limit: maxRefinementTokensPerPair - oldSlices.count)
+    else { return coarseOperations(old: old, new: new) }
 
     let script = editsSlices(
       oldBytes: oldBytes, oldSlices: oldSlices, newBytes: newBytes, newSlices: newSlices)
@@ -1507,7 +1426,7 @@ public enum DiffEngine {
     }
     let total = oldMidCount + newMidCount
     var capacity = 8
-    while capacity < total * 2 { capacity &*= 2 }
+    while capacity < total * 2 { capacity *= 2 }
     let mask = capacity - 1
     var slots = [Int](repeating: -1, count: capacity)
     var unique: [InternEntry] = []
@@ -1709,8 +1628,10 @@ public enum DiffEngine {
       }
     }
     return (
-      coalescingSplitGraphemeBoundaries(before, in: oldText),
-      coalescingSplitGraphemeBoundaries(after, in: newText)
+      coalescingSplitGraphemeBoundaries(
+        before, in: oldText, atomicRanges: RenderedLine.formulaRanges([oldLine])),
+      coalescingSplitGraphemeBoundaries(
+        after, in: newText, atomicRanges: RenderedLine.formulaRanges([newLine]))
     )
   }
 
@@ -1823,43 +1744,56 @@ public enum DiffEngine {
   /// or changed whole, the point before it with it; segments one number has
   /// past the end of the other are changed.
   public static func outline(old: String, new: String) -> (old: [DiffSegment], new: [DiffSegment]) {
-    let a = segments(old)
-    let b = segments(new)
-    func marked(_ own: [[UInt8]], against other: [[UInt8]]) -> [DiffSegment] {
-      var out: [DiffSegment] = []
-      for (index, segment) in own.enumerated() {
-        let text = String(decoding: (index == 0 ? [] : [0x2E]) + segment, as: UTF8.self)
-        let kept = index < other.count && other[index] == segment
-        append(kept ? .unchanged(text) : .changed(text), to: &out)
-      }
-      return out
+    let a = Array(old.utf8)
+    let b = Array(new.utf8)
+    func levelEnd(_ bytes: [UInt8], from start: Int, first: Bool) -> Int {
+      var end = start
+      if !first && end < bytes.count { end += 1 }  // include the preceding point
+      while end < bytes.count && bytes[end] != 0x2E { end += 1 }
+      return end
     }
-    return (marked(a, against: b), marked(b, against: a))
-  }
-
-  /// A number's segments, between its points.
-  static func segments(_ number: String) -> [[UInt8]] {
-    guard !number.utf8.isEmpty else { return [] }
-    return number.utf8.split(separator: 0x2E, omittingEmptySubsequences: false).map(Array.init)
+    var oldChanges: [Range<Int>] = []
+    var newChanges: [Range<Int>] = []
+    var i = 0
+    var j = 0
+    var first = true
+    while i < a.count || j < b.count {
+      let oldEnd = levelEnd(a, from: i, first: first)
+      let newEnd = levelEnd(b, from: j, first: first)
+      if !sliceEquals(a, i, oldEnd, b, j, newEnd) {
+        recordChange(i..<oldEnd, in: &oldChanges)
+        recordChange(j..<newEnd, in: &newChanges)
+      }
+      i = oldEnd
+      j = newEnd
+      first = false
+    }
+    return (
+      coalescingSplitGraphemeBoundaries(markedRanges(oldChanges, in: a), in: old),
+      coalescingSplitGraphemeBoundaries(markedRanges(newChanges, in: b), in: new)
+    )
   }
 
   /// Decodes one UTF-8 scalar starting at `i` in `bytes`, returning `nil` for
   /// an invalid lead or truncated sequence. Pure byte arithmetic, Embedded Swift safe.
   private static func decodeUTF8Scalar(_ bytes: [UInt8], at i: Int) -> (scalar: UInt32, next: Int)? {
     let count = bytes.count
+    guard i >= 0 && i < count else { return nil }
     let b = bytes[i]
     if b < 0x80 {
       return (UInt32(b), i + 1)
     } else if b >= 0xC2 && b <= 0xDF && i + 1 < count && (bytes[i + 1] & 0xC0) == 0x80 {
       let scalar = ((UInt32(b) & 0x1F) << 6) | (UInt32(bytes[i + 1]) & 0x3F)
       return (scalar, i + 2)
-    } else if b >= 0xE0 && b <= 0xEF && i + 2 < count
+    } else if b >= 0xE0 && b <= 0xEF && count - i >= 3
+      && (b != 0xE0 || bytes[i + 1] >= 0xA0) && (b != 0xED || bytes[i + 1] < 0xA0)
       && (bytes[i + 1] & 0xC0) == 0x80 && (bytes[i + 2] & 0xC0) == 0x80
     {
       let scalar =
         ((UInt32(b) & 0x0F) << 12) | ((UInt32(bytes[i + 1]) & 0x3F) << 6) | (UInt32(bytes[i + 2]) & 0x3F)
       return (scalar, i + 3)
-    } else if b >= 0xF0 && b <= 0xF4 && i + 3 < count
+    } else if b >= 0xF0 && b <= 0xF4 && count - i >= 4
+      && (b != 0xF0 || bytes[i + 1] >= 0x90) && (b != 0xF4 || bytes[i + 1] < 0x90)
       && (bytes[i + 1] & 0xC0) == 0x80 && (bytes[i + 2] & 0xC0) == 0x80 && (bytes[i + 3] & 0xC0) == 0x80
     {
       let scalar =
@@ -1877,7 +1811,7 @@ public enum DiffEngine {
   /// regional indicator flag pairs, and Indic conjunct clusters.
   static func nextGraphemeClusterEnd(in bytes: [UInt8], from start: Int) -> Int {
     let count = bytes.count
-    guard start < count else { return start }
+    guard start >= 0 && start < count else { return start }
     guard let first = decodeUTF8Scalar(bytes, at: start) else { return start + 1 }
     let s0 = first.scalar
     var pos = first.next
@@ -2063,11 +1997,16 @@ public enum DiffEngine {
     maxTokens: Int,
     into out: inout [TokenSlice]
   ) -> Bool {
+    guard start >= 0, start <= end, end <= bytes.count else { return false }
     guard start < end else { return true }
+    guard bytes[start] & 0xC0 != 0x80,
+      end == bytes.count || bytes[end] & 0xC0 != 0x80
+    else { return false }
     var runStart = -1
     var currentClass = CharacterClass.word
     var i = start
     while i < end {
+      if bytes[i] >= 0x80 && decodeUTF8Scalar(bytes, at: i) == nil { return false }
       let rawNext = nextGraphemeClusterEnd(in: bytes, from: i)
       let next = rawNext <= end ? rawNext : end
       let kind = clusterClass(in: bytes, from: i, to: next)
@@ -2097,138 +2036,156 @@ public enum DiffEngine {
     return true
   }
 
-  /// Streaming zero-copy XML markup tokenizer returning `nil` if total tokens
-  /// would exceed `maxTokens`.
-  static func markupTokenSlices(in bytes: [UInt8], maxTokens: Int) -> [TokenSlice]? {
-    let n = bytes.count
-    guard n > 0 else { return [] }
-    var out: [TokenSlice] = []
-    var runStart = 0
-    var i = 0
+  // MARK: - XML token boundaries
 
-    func flushRun(upTo end: Int) -> Bool {
-      guard end > runStart else { return true }
-      return tokenizeSlices(in: bytes, from: runStart, to: end, maxTokens: maxTokens, into: &out)
+  private static func isNameStart(_ value: UInt32) -> Bool {
+    switch value {
+    case 0x3A, 0x41...0x5A, 0x5F, 0x61...0x7A, 0xC0...0xD6, 0xD8...0xF6,
+      0xF8...0x2FF, 0x370...0x37D, 0x37F...0x1FFF, 0x200C...0x200D,
+      0x2070...0x218F, 0x2C00...0x2FEF, 0x3001...0xD7FF, 0xF900...0xFDCF,
+      0xFDF0...0xFFFD, 0x10000...0xEFFFF:
+      return true
+    default: return false
     }
+  }
 
+  /// Recognize the spelling of a reference without resolving names or
+  /// converting arbitrarily long digit strings to integers.
+  private static func referenceEnd(_ bytes: [UInt8], at start: Int) -> Int? {
+    var i = start + 1
+    guard i < bytes.count else { return nil }
+    if bytes[i] == 0x23 {
+      i += 1
+      let hex = i < bytes.count && bytes[i] == 0x78
+      if hex { i += 1 }
+      let digits = i
+      while i < bytes.count {
+        let b = bytes[i]
+        let decimal = b >= 0x30 && b <= 0x39
+        let letter = (b >= 0x41 && b <= 0x46) || (b >= 0x61 && b <= 0x66)
+        if !decimal && !(hex && letter) { break }
+        i += 1
+      }
+      if digits == i { return nil }
+    } else {
+      guard let first = decodeUTF8Scalar(bytes, at: i), isNameStart(first.scalar) else { return nil }
+      i = first.next
+      while i < bytes.count, bytes[i] != 0x3B, let next = decodeUTF8Scalar(bytes, at: i) {
+        switch next.scalar {
+        case 0x2D, 0x2E, 0x30...0x39, 0xB7, 0x300...0x36F, 0x203F...0x2040: break
+        default: if !isNameStart(next.scalar) { return nil }
+        }
+        i = next.next
+      }
+    }
+    return i < bytes.count && bytes[i] == 0x3B ? i + 1 : nil
+  }
+
+  private static func terminatorEnd(
+    _ bytes: [UInt8], from start: Int, matching terminator: [UInt8]
+  ) -> Int? {
+    var i = start
+    while bytes.count - i >= terminator.count {
+      if bytes[i] == terminator[0], bytes[i...].starts(with: terminator) {
+        return i + terminator.count
+      }
+      i += 1
+    }
+    return nil
+  }
+
+  /// A failed scan resumes at the next unquoted '<' or the end, so malformed
+  /// input never causes repeated scans of the same suffix.
+  private static func tagEnd(_ bytes: [UInt8], at start: Int) -> (end: Int, complete: Bool) {
+    let n = bytes.count
+    guard start + 1 < n else { return (n, false) }
+    let declaration = bytes[start + 1] == 0x21
+    if declaration && bytes[start...].starts(with: Array("<![CDATA[".utf8)) {
+      let end = terminatorEnd(bytes, from: start + 9, matching: [0x5D, 0x5D, 0x3E])
+      return (end ?? n, end != nil)
+    }
+    var depth = 0
+    var quote: UInt8 = 0
+    var i = start
     while i < n {
-      guard bytes[i] == 0x3C else {  // '<'
+      let b = bytes[i]
+      if quote != 0 {
+        if b == quote { quote = 0 }
+      } else if b == 0x22 || b == 0x27 {
+        quote = b
+      } else if b == 0x3C {
+        if i != start && depth == 0 { return (i, false) }
+        // Comments and processing instructions can also occur in a DTD.
+        if bytes[i...].starts(with: [0x3C, 0x21, 0x2D, 0x2D]) {
+          guard let end = terminatorEnd(bytes, from: i + 4, matching: [0x2D, 0x2D, 0x3E])
+          else { return (n, false) }
+          if i == start { return (end, true) }
+          i = end
+          continue
+        }
+        if bytes[i...].starts(with: [0x3C, 0x3F]) {
+          guard let end = terminatorEnd(bytes, from: i + 2, matching: [0x3F, 0x3E])
+          else { return (n, false) }
+          if i == start { return (end, true) }
+          i = end
+          continue
+        }
+      } else if declaration && b == 0x5B {
+        depth += 1
+      } else if declaration && b == 0x5D && depth > 0 {
+        depth -= 1
+      } else if b == 0x3E && depth == 0 {
+        return (i + 1, true)
+      }
+      i += 1
+    }
+    return (n, false)
+  }
+
+  /// Stream plain spans and atomic XML tokens. Inside an opening tag only
+  /// references are atomic so attribute values can be compared word by word.
+  @discardableResult
+  private static func scanMarkup(
+    in bytes: [UInt8], tags: Bool, emit: (Int, Int, Bool) -> Bool
+  ) -> Bool {
+    var start = 0
+    var i = 0
+    while i < bytes.count {
+      let end: Int
+      if bytes[i] == 0x26, let ref = referenceEnd(bytes, at: i) {
+        end = ref
+      } else if tags && bytes[i] == 0x3C {
+        let tag = tagEnd(bytes, at: i)
+        if !tag.complete {
+          i = tag.end
+          continue
+        }
+        end = tag.end
+      } else {
         i += 1
         continue
       }
-      if !flushRun(upTo: i) { return nil }
-      let tagStart = i
-
-      // XML comment: <!-- ... -->
-      if i + 3 < n && bytes[i + 1] == 0x21 && bytes[i + 2] == 0x2D && bytes[i + 3] == 0x2D {
-        var j = i + 4
-        var closed = false
-        while j + 2 < n {
-          if bytes[j] == 0x2D && bytes[j + 1] == 0x2D && bytes[j + 2] == 0x3E {
-            j += 3
-            closed = true
-            break
-          }
-          j += 1
-        }
-        if closed {
-          if out.count >= maxTokens { return nil }
-          out.append(TokenSlice(start: tagStart, end: j, hash: fnv1aSlice(bytes, from: tagStart, to: j)))
-          i = j
-          runStart = j
-          continue
-        }
-        guard tokenizeSlices(in: bytes, from: tagStart, to: n, maxTokens: maxTokens, into: &out) else {
-          return nil
-        }
-        return out
-      }
-
-      // CDATA section: <![CDATA[ ... ]]>
-      if i + 8 < n && bytes[i + 1] == 0x21 && bytes[i + 2] == 0x5B && bytes[i + 3] == 0x43
-        && bytes[i + 4] == 0x44 && bytes[i + 5] == 0x41 && bytes[i + 6] == 0x54
-        && bytes[i + 7] == 0x41 && bytes[i + 8] == 0x5B
-      {
-        var j = i + 9
-        var closed = false
-        while j + 2 < n {
-          if bytes[j] == 0x5D && bytes[j + 1] == 0x5D && bytes[j + 2] == 0x3E {
-            j += 3
-            closed = true
-            break
-          }
-          j += 1
-        }
-        if closed {
-          if out.count >= maxTokens { return nil }
-          out.append(TokenSlice(start: tagStart, end: j, hash: fnv1aSlice(bytes, from: tagStart, to: j)))
-          i = j
-          runStart = j
-          continue
-        }
-        guard tokenizeSlices(in: bytes, from: tagStart, to: n, maxTokens: maxTokens, into: &out) else {
-          return nil
-        }
-        return out
-      }
-
-      // XML processing instruction `<?...?>`
-      if i + 1 < n && bytes[i + 1] == 0x3F {
-        var j = i + 2
-        var closed = false
-        while j + 1 < n {
-          if bytes[j] == 0x3F && bytes[j + 1] == 0x3E {
-            j += 2
-            closed = true
-            break
-          }
-          j += 1
-        }
-        if closed {
-          if out.count >= maxTokens { return nil }
-          out.append(TokenSlice(start: tagStart, end: j, hash: fnv1aSlice(bytes, from: tagStart, to: j)))
-          i = j
-          runStart = j
-          continue
-        }
-        guard tokenizeSlices(in: bytes, from: tagStart, to: n, maxTokens: maxTokens, into: &out) else {
-          return nil
-        }
-        return out
-      }
-
-      // Standard tag: respect single/double-quoted attributes.
-      var j = i + 1
-      var quote: UInt8 = 0
-      var closed = false
-      while j < n {
-        let b = bytes[j]
-        if quote != 0 {
-          if b == quote { quote = 0 }
-        } else if b == 0x22 || b == 0x27 {
-          quote = b
-        } else if b == 0x3E {
-          j += 1
-          closed = true
-          break
-        }
-        j += 1
-      }
-      if closed {
-        if out.count >= maxTokens { return nil }
-        out.append(TokenSlice(start: tagStart, end: j, hash: fnv1aSlice(bytes, from: tagStart, to: j)))
-        i = j
-        runStart = j
-      } else {
-        guard tokenizeSlices(in: bytes, from: tagStart, to: n, maxTokens: maxTokens, into: &out) else {
-          return nil
-        }
-        return out
-      }
+      if i > start && !emit(start, i, false) { return false }
+      if !emit(i, end, true) { return false }
+      start = end
+      i = end
     }
+    return start == bytes.count || emit(start, bytes.count, false)
+  }
 
-    if !flushRun(upTo: n) { return nil }
-    return out
+  static func markupTokenSlices(
+    in bytes: [UInt8], maxTokens: Int, tags: Bool = true
+  ) -> [TokenSlice]? {
+    var out: [TokenSlice] = []
+    let complete = scanMarkup(in: bytes, tags: tags) { start, end, atomic in
+      if !atomic {
+        return tokenizeSlices(in: bytes, from: start, to: end, maxTokens: maxTokens, into: &out)
+      }
+      guard out.count < maxTokens else { return false }
+      out.append(TokenSlice(start: start, end: end, hash: fnv1aSlice(bytes, from: start, to: end)))
+      return true
+    }
+    return complete ? out : nil
   }
 
   /// Pure-byte grapheme-cluster tokenizer shared by Embedded Swift WASM and
@@ -2272,186 +2229,22 @@ public enum DiffEngine {
   /// so keycap emoji, combining marks, variation selectors, ZWJ sequences, and
   /// Indic clusters are never split across tokens or diff segments.
   public static func tokens(_ text: String) -> [String] {
-    #if SERVER
-      guard !text.utf8.isEmpty else { return [] }
-      var out: [String] = []
-      var runStart: String.Index? = nil
-      var currentClass = CharacterClass.word
-      var i = text.startIndex
-      while i < text.endIndex {
-        let next = text.index(after: i)
-        let cluster = text[i..<next]
-        var scalars = cluster.unicodeScalars.makeIterator()
-        let kind: CharacterClass
-        if let first = scalars.next() {
-          let firstKind = CharacterClass(first.value)
-          switch firstKind {
-          case .space:
-            var allSpace = true
-            while let s = scalars.next() {
-              guard case .space = CharacterClass(s.value) else {
-                allSpace = false
-                break
-              }
-            }
-            kind = allSpace ? .space : .punctuation
-          case .punctuation:
-            kind = .punctuation
-          case .word:
-            kind = .word
-          }
-        } else {
-          kind = .word
-        }
-        if case .punctuation = kind {
-          if let start = runStart {
-            out.append(String(text[start..<i]))
-            runStart = nil
-          }
-          out.append(String(cluster))
-        } else if let start = runStart, !kind.continues(currentClass) {
-          out.append(String(text[start..<i]))
-          runStart = i
-          currentClass = kind
-        } else if runStart == nil {
-          runStart = i
-          currentClass = kind
-        }
-        i = next
-      }
-      if let start = runStart {
-        out.append(String(text[start..<text.endIndex]))
-      }
-      return out
-    #else
-      return tokenizeBytes(Array(text.utf8))
-    #endif
+    tokenizeBytes(Array(text.utf8))
   }
 
-  /// XML's tokens: each tag, comment, CDATA section, or processing instruction
-  /// whole, from its `<` to its matching terminator (ignoring `>` inside
-  /// quoted attributes, comments, and CDATA); between them, the text's own tokens.
+  /// XML tags, declarations, comments, CDATA sections, processing instructions
+  /// and entity references retain their original spelling as whole tokens.
   public static func markupTokens(_ text: String) -> [String] {
     let bytes = Array(text.utf8)
-    let n = bytes.count
     var out: [String] = []
-    var runStart = 0
-    var i = 0
-
-    func flushRun(upTo end: Int) {
-      if end > runStart {
-        let run = String(decoding: bytes[runStart..<end], as: UTF8.self)
-        out += tokens(run)
-      }
-    }
-
-    while i < n {
-      guard bytes[i] == 0x3C else {  // '<'
-        i += 1
-        continue
-      }
-      flushRun(upTo: i)
-      let tagStart = i
-
-      // XML comment: <!-- ... -->
-      if i + 3 < n && bytes[i + 1] == 0x21 && bytes[i + 2] == 0x2D && bytes[i + 3] == 0x2D {
-        var j = i + 4
-        var closed = false
-        while j + 2 < n {
-          if bytes[j] == 0x2D && bytes[j + 1] == 0x2D && bytes[j + 2] == 0x3E {
-            j += 3
-            closed = true
-            break
-          }
-          j += 1
-        }
-        if closed {
-          out.append(String(decoding: bytes[tagStart..<j], as: UTF8.self))
-          i = j
-          runStart = j
-          continue
-        }
-        // Unterminated comment: emit as text.
-        out += tokens(String(decoding: bytes[tagStart..<n], as: UTF8.self))
-        return out
-      }
-
-      // CDATA section: <![CDATA[ ... ]]>
-      if i + 8 < n && bytes[i + 1] == 0x21 && bytes[i + 2] == 0x5B && bytes[i + 3] == 0x43
-        && bytes[i + 4] == 0x44 && bytes[i + 5] == 0x41 && bytes[i + 6] == 0x54
-        && bytes[i + 7] == 0x41 && bytes[i + 8] == 0x5B
-      {
-        var j = i + 9
-        var closed = false
-        while j + 2 < n {
-          if bytes[j] == 0x5D && bytes[j + 1] == 0x5D && bytes[j + 2] == 0x3E {
-            j += 3
-            closed = true
-            break
-          }
-          j += 1
-        }
-        if closed {
-          out.append(String(decoding: bytes[tagStart..<j], as: UTF8.self))
-          i = j
-          runStart = j
-          continue
-        }
-        out += tokens(String(decoding: bytes[tagStart..<n], as: UTF8.self))
-        return out
-      }
-
-      // XML processing instruction `<?...?>`: ends strictly at `?>`, never at a bare `>`.
-      if i + 1 < n && bytes[i + 1] == 0x3F {
-        var j = i + 2
-        var closed = false
-        while j + 1 < n {
-          if bytes[j] == 0x3F && bytes[j + 1] == 0x3E {
-            j += 2
-            closed = true
-            break
-          }
-          j += 1
-        }
-        if closed {
-          out.append(String(decoding: bytes[tagStart..<j], as: UTF8.self))
-          i = j
-          runStart = j
-          continue
-        }
-        out += tokens(String(decoding: bytes[tagStart..<n], as: UTF8.self))
-        return out
-      }
-
-      // Standard tag: respect single/double-quoted attributes.
-      var j = i + 1
-      var quote: UInt8 = 0
-      var closed = false
-      while j < n {
-        let b = bytes[j]
-        if quote != 0 {
-          if b == quote { quote = 0 }
-        } else if b == 0x22 || b == 0x27 {
-          quote = b
-        } else if b == 0x3E {  // '>'
-          j += 1
-          closed = true
-          break
-        }
-        j += 1
-      }
-      if closed {
-        out.append(String(decoding: bytes[tagStart..<j], as: UTF8.self))
-        i = j
-        runStart = j
+    scanMarkup(in: bytes, tags: true) { start, end, atomic in
+      if atomic {
+        out.append(String(decoding: bytes[start..<end], as: UTF8.self))
       } else {
-        // A `<` never closed is text.
-        out += tokens(String(decoding: bytes[tagStart..<n], as: UTF8.self))
-        return out
+        out.append(contentsOf: tokenizeBytes(Array(bytes[start..<end])))
       }
+      return true
     }
-
-    flushRun(upTo: n)
     return out
   }
 
@@ -2469,26 +2262,24 @@ public enum DiffEngine {
 
   static func tagForm(_ token: String) -> TagForm? {
     let bytes = Array(token.utf8)
-    guard bytes.count >= 3, bytes[0] == 0x3C, bytes[bytes.count - 1] == 0x3E else { return nil }
-    // `<!…>`, `<?…>`, `</…>`.
-    if bytes[1] == 0x21 || bytes[1] == 0x3F || bytes[1] == 0x2F { return nil }
-    let selfClosing = bytes[bytes.count - 2] == 0x2F
-    let end = selfClosing ? bytes.count - 2 : bytes.count - 1
-    var name: [UInt8] = []
-    for byte in bytes[1..<end] {
-      if byte == 0x20 || byte == 0x09 || byte == 0x0A || byte == 0x0D || byte == 0x2F { break }
-      name.append(byte)
-    }
-    guard !name.isEmpty else { return nil }
-    return selfClosing ? .selfClosing(name) : .start(name)
+    guard let form = tagFormSlice(in: bytes, from: 0, to: bytes.count) else { return nil }
+    let name = Array(bytes[form.nameStart..<form.nameEnd])
+    return form.selfClosing ? .selfClosing(name) : .start(name)
   }
 
   /// Whether `text` ends inside an unclosed `<…` tag (e.g., an intra-tag edit
   /// produced by `refineTagPairs`), which `balancedSlides` must never slide.
   static func hasUnclosedTag(_ text: String) -> Bool {
-    for byte in text.utf8.reversed() {
-      if byte == 0x3C { return true }
-      if byte == 0x3E { return false }
+    let bytes = Array(text.utf8)
+    var i = 0
+    while i < bytes.count {
+      if bytes[i] == 0x3C {
+        let tag = tagEnd(bytes, at: i)
+        if !tag.complete && tag.end == bytes.count { return true }
+        i = tag.end
+      } else {
+        i += 1
+      }
     }
     return false
   }
@@ -2500,6 +2291,26 @@ public enum DiffEngine {
   /// exceeds `myersWorkBudget`.
   private static let myersWorkBudget = 8_000_000
 
+  /// A pure subsequence has a known minimum distance. Repeated values can
+  /// otherwise exhaust the frontier budget even when every shorter-side item
+  /// can be kept. Commit the greedy alignment only after proving containment.
+  private static func markExtras(
+    in longer: [Int], keeping shorter: [Int], changes: inout [Bool]
+  ) -> Bool {
+    var j = 0
+    for value in longer where j < shorter.count && value == shorter[j] { j += 1 }
+    guard j == shorter.count else { return false }
+    j = 0
+    for i in longer.indices {
+      if j < shorter.count && longer[i] == shorter[j] {
+        j += 1
+      } else {
+        changes[i] = true
+      }
+    }
+    return true
+  }
+
   private static func myersDiff(
     _ oldIDs: [Int],
     _ newIDs: [Int],
@@ -2507,6 +2318,12 @@ public enum DiffEngine {
     removed: inout [Bool],
     inserted: inout [Bool]
   ) {
+    if oldIDs.count > newIDs.count, markExtras(in: oldIDs, keeping: newIDs, changes: &removed) {
+      return
+    }
+    if newIDs.count > oldIDs.count, markExtras(in: newIDs, keeping: oldIDs, changes: &inserted) {
+      return
+    }
     let totalLen = oldIDs.count + newIDs.count
     let maxHalf = (totalLen + 1) / 2 + 2
     let offset = maxHalf
@@ -2555,7 +2372,7 @@ public enum DiffEngine {
       var midEndX = 0
       var midEndY = 0
 
-      for d in 1...maxD {
+      search: for d in 1...maxD {
         budget -= (2 * d + 1)
         if budget < 0 {
           budgetExhausted = true
@@ -2588,6 +2405,11 @@ public enum DiffEngine {
           let snakeStartX = x
           let snakeStartY = y
           while x < n && y < m && oldIDs[aStart + x] == newIDs[bStart + y] {
+            if budget == 0 {
+              budgetExhausted = true
+              break search
+            }
+            budget -= 1
             x += 1
             y += 1
           }
@@ -2637,6 +2459,11 @@ public enum DiffEngine {
           let snakeEndX = x
           let snakeEndY = y
           while x > 0 && y > 0 && oldIDs[aStart + x - 1] == newIDs[bStart + y - 1] {
+            if budget == 0 {
+              budgetExhausted = true
+              break search
+            }
+            budget -= 1
             x -= 1
             y -= 1
           }
@@ -2926,7 +2753,7 @@ public enum DiffEngine {
       var bestA = -1
       var bestB = -1
       var j = bStart
-      while j < bEnd && workBudget >= 0 {
+      candidates: while j < bEnd && workBudget >= 0 {
         let id = newIDs[j]
         let freq = counts[id]
         if freq > 0 && freq <= histogramMaxOccurrences && freq <= bestFreq {
@@ -2940,6 +2767,7 @@ public enum DiffEngine {
             var lb = j
             var minFreq = freq
             while la > aStart && lb > bStart && oldIDs[la - 1] == newIDs[lb - 1] {
+              if !consumeHistogramWork(&workBudget, by: 1) { break candidates }
               la -= 1
               lb -= 1
               let f = counts[oldIDs[la]]
@@ -2948,6 +2776,7 @@ public enum DiffEngine {
             var ra = pos + 1
             var rb = j + 1
             while ra < aEnd && rb < bEnd && oldIDs[ra] == newIDs[rb] {
+              if !consumeHistogramWork(&workBudget, by: 1) { break candidates }
               let f = counts[oldIDs[ra]]
               if f < minFreq { minFreq = f }
               ra += 1
@@ -2984,7 +2813,7 @@ public enum DiffEngine {
         counts[id] = 0
         head[id] = -1
       }
-      if workBudget >= 0 && bestLen > 0 {
+      if bestLen > 0 {
         let leftA0 = aStart
         let leftA1 = bestA
         let leftB0 = bStart
@@ -3033,7 +2862,7 @@ public enum DiffEngine {
       if same(old, new) {
         out.append((.equal, old))
       } else {
-        out += operations(old: old, new: new, markup: false)
+        out += operations(old: old, new: new, markup: false, insideTag: true)
       }
     }
     while i < input.count {
@@ -3262,6 +3091,8 @@ public enum DiffEngine {
       // Letters, digits, the underscore.
       case 0x30...0x39, 0x41...0x5A, 0x61...0x7A, 0x5F: self = .word
       case 0x21...0x7E: self = .punctuation
+      // Danda and double danda delimit Indic words and sentences.
+      case 0x0964, 0x0965: self = .punctuation
       // Latin-1: ¡ « » ¿ § ¶ · and the rest of its punctuation and signs.
       case 0xA1, 0xA7, 0xAB, 0xB6, 0xB7, 0xBB, 0xBF, 0xD7, 0xF7: self = .punctuation
       // General Punctuation (dashes, quotes, ellipsis, primes…), its
@@ -3328,8 +3159,8 @@ public enum DiffEngine {
     var out = ""
     out.reserveCapacity(total)
     for (index, part) in parts.enumerated() {
-      if index > 0 { out += separator }
-      out += part
+      if index > 0 { out.append(separator) }
+      out.append(part)
     }
     return out
   }
@@ -3454,6 +3285,39 @@ public enum DiffEngine {
         if case .formula = token.kind { return true }
         return false
       }
+    }
+
+    fileprivate func sameFormulas(as other: RenderedLine) -> Bool {
+      var j = 0
+      for token in tokens {
+        guard case .formula = token.kind else { continue }
+        while j < other.tokens.count {
+          if case .formula = other.tokens[j].kind { break }
+          j += 1
+        }
+        guard j < other.tokens.count, DiffEngine.same(token.text, other.tokens[j].text),
+          Self.sameStyle(token.style, other.tokens[j].style)
+        else { return false }
+        j += 1
+      }
+      for token in other.tokens[j...] {
+        if case .formula = token.kind { return false }
+      }
+      return true
+    }
+
+    fileprivate static func formulaRanges(_ lines: [RenderedLine]) -> [Range<Int>] {
+      var ranges: [Range<Int>] = []
+      var offset = 0
+      for (index, line) in lines.enumerated() {
+        if index > 0 { offset += 1 }
+        for token in line.tokens {
+          let end = offset + token.text.utf8.count
+          if case .formula = token.kind, offset < end { ranges.append(offset..<end) }
+          offset = end
+        }
+      }
+      return ranges
     }
 
     /// Byte-exact length-prefixed encoding of every `.figure` token's geometry
@@ -3649,114 +3513,105 @@ public enum DiffEngine {
   /// equivalent spellings, or dashes, quotes and spaces of one family.
   public static func looksAlike(_ a: String, _ b: String) -> Bool {
     guard !same(a, b) else { return false }
-    let uA = a.utf8
-    let uB = b.utf8
-    var ia = uA.startIndex
-    var ib = uB.startIndex
-    let endA = uA.endIndex
-    let endB = uB.endIndex
-    // Fast zero-allocation ASCII prefix pass: safe standalone ASCII bytes
-    // (`< 0x80` followed by `< 0x80` or end) never decompose or combine, and no
-    // two distinct ASCII bytes map to the same skeleton scalar.
-    while ia < endA && ib < endB {
-      let ba = uA[ia]
-      let bb = uB[ib]
-      if ba >= 0x80 || bb >= 0x80 { break }
-      let nextA = uA.index(after: ia)
-      let nextB = uB.index(after: ib)
-      if (nextA < endA && uA[nextA] >= 0x80) || (nextB < endB && uB[nextB] >= 0x80) {
-        break
-      }
-      if ba != bb { return false }
-      ia = nextA
-      ib = nextB
+    var left = SkeletonIterator(a)
+    var right = SkeletonIterator(b)
+    while let scalar = left.next() {
+      if right.next() != scalar { return false }
     }
-    if ia == endA || ib == endB { return ia == endA && ib == endB }
-    return skeleton(String(decoding: Array(uA[ia..<endA]), as: UTF8.self))
-      == skeleton(String(decoding: Array(uB[ib..<endB]), as: UTF8.self))
+    return right.next() == nil
+  }
+
+  private static func folded(_ scalar: UInt32) -> UInt32 {
+    switch scalar {
+    case 0x2D, 0x2010...0x2015, 0x2212, 0xFE58, 0xFE63, 0xFF0D: return 0x2D
+    case 0x27, 0x2018, 0x2019, 0x201B, 0x02BC, 0x2032: return 0x27
+    case 0x22, 0x201C, 0x201D, 0x201F, 0x2033: return 0x22
+    case 0x20, 0xA0, 0x1680, 0x2000...0x200A, 0x202F, 0x205F, 0x3000: return 0x20
+    default: return scalar
+    }
+  }
+
+  /// Only a run of non-starters can require ordering across the buffer
+  /// boundary. Check the decomposed first scalar, including for Tibetan
+  /// vowels whose original combining class is zero.
+  private struct SkeletonIterator {
+    var source: String.UnicodeScalarView.Iterator
+    var pending: UInt32?
+    var buffer: [UInt32] = []
+    var index = 0
+
+    init(_ text: String) {
+      source = text.unicodeScalars.makeIterator()
+    }
+
+    mutating func next() -> UInt32? {
+      if index == buffer.count {
+        guard let first = pending ?? source.next()?.value else { return nil }
+        pending = nil
+        if first < 0xC0 { return folded(first) }
+        buffer.removeAll(keepingCapacity: true)
+        index = 0
+        UnicodeTables.decomposeScalar(first, into: &buffer)
+        while let scalar = source.next() {
+          let start = buffer.count
+          UnicodeTables.decomposeScalar(scalar.value, into: &buffer)
+          if start >= 1024 && UnicodeTables.canonicalCombiningClass(buffer[start]) == 0 {
+            pending = scalar.value
+            buffer.removeSubrange(start...)
+            break
+          }
+        }
+        UnicodeTables.canonicalOrder(&buffer)
+      }
+      let result = folded(buffer[index])
+      index += 1
+      return result
+    }
   }
 
   static func skeleton(_ text: String) -> [UInt32] {
-    var scalars: [UInt32] = []
-    scalars.reserveCapacity(text.utf8.count)
-    for scalar in text.unicodeScalars {
-      scalars.append(scalar.value)
-    }
-    var decomposed = UnicodeTables.canonicalDecompose(scalars)
-    for i in 0..<decomposed.count {
-      switch decomposed[i] {
-      case 0x2D, 0x2010...0x2015, 0x2212, 0xFE58, 0xFE63, 0xFF0D: decomposed[i] = 0x2D
-      case 0x27, 0x2018, 0x2019, 0x201B, 0x02BC, 0x2032: decomposed[i] = 0x27
-      case 0x22, 0x201C, 0x201D, 0x201F, 0x2033: decomposed[i] = 0x22
-      case 0x20, 0xA0, 0x1680, 0x2000...0x200A, 0x202F, 0x205F, 0x3000: decomposed[i] = 0x20
-      default: break
-      }
-    }
-    return decomposed
+    var iterator = SkeletonIterator(text)
+    var result: [UInt32] = []
+    while let scalar = iterator.next() { result.append(scalar) }
+    return result
   }
 
-  /// Zero-allocation streaming check for `withoutSpaces(a) == withoutSpaces(b)`
-  /// with an ASCII fast path that exits on the first mismatching byte.
+  /// A whitespace base with a combining mark, or with a preceding Prepend,
+  /// belongs to a non-space cluster. Controls always break except for CRLF,
+  /// whose two scalars are both whitespace.
+  private struct NonSpaceIterator {
+    var source: String.UnicodeScalarView.Iterator
+    var current: UInt32?
+    var precededByPrepend = false
+
+    init(_ text: String) {
+      source = text.unicodeScalars.makeIterator()
+      current = source.next()?.value
+    }
+
+    mutating func next() -> UInt32? {
+      while let scalar = current {
+        let prepended = precededByPrepend
+        precededByPrepend = isGraphemePrepend(scalar)
+        current = source.next()?.value
+        guard case .space = CharacterClass(scalar) else { return scalar }
+        if scalar == 0x0D || scalar == 0x0A || isGraphemeControl(scalar) { continue }
+        if prepended { return scalar }
+        if let next = current, next == 0x200D || isGraphemeExtend(next) || isGraphemeSpacingMark(next) {
+          return scalar
+        }
+      }
+      return nil
+    }
+  }
+
   static func withoutSpacesEqual(_ a: String, _ b: String) -> Bool {
-    let uA = a.utf8
-    let uB = b.utf8
-    var ia = uA.startIndex
-    var ib = uB.startIndex
-    let endA = uA.endIndex
-    let endB = uB.endIndex
-
-    @inline(__always)
-    func isASCIISpace(_ byte: UInt8) -> Bool {
-      byte == 0x20 || (byte >= 0x09 && byte <= 0x0D)
+    var left = NonSpaceIterator(a)
+    var right = NonSpaceIterator(b)
+    while let scalar = left.next() {
+      if right.next() != scalar { return false }
     }
-
-    while true {
-      var needSlowA = false
-      while ia < endA {
-        let ba = uA[ia]
-        if ba >= 0x80 {
-          needSlowA = true
-          break
-        }
-        let nextA = uA.index(after: ia)
-        if nextA < endA && uA[nextA] >= 0x80 {
-          needSlowA = true
-          break
-        }
-        if isASCIISpace(ba) {
-          ia = nextA
-        } else {
-          break
-        }
-      }
-      var needSlowB = false
-      while ib < endB {
-        let bb = uB[ib]
-        if bb >= 0x80 {
-          needSlowB = true
-          break
-        }
-        let nextB = uB.index(after: ib)
-        if nextB < endB && uB[nextB] >= 0x80 {
-          needSlowB = true
-          break
-        }
-        if isASCIISpace(bb) {
-          ib = nextB
-        } else {
-          break
-        }
-      }
-      if needSlowA || needSlowB {
-        return withoutSpacesBytes(Array(uA[ia..<endA])) == withoutSpacesBytes(Array(uB[ib..<endB]))
-      }
-      if ia == endA || ib == endB {
-        return ia == endA && ib == endB
-      }
-      if uA[ia] != uB[ib] { return false }
-      ia = uA.index(after: ia)
-      ib = uB.index(after: ib)
-    }
+    return right.next() == nil
   }
 
   private static func withoutSpacesBytes(_ bytes: [UInt8]) -> [UInt8] {

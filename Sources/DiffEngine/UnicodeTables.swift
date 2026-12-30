@@ -94,7 +94,7 @@ enum UnicodeTables {
     return 0
   }
 
-  private static func decomposeScalar(_ scalar: UInt32, into out: inout [UInt32]) {
+  static func decomposeScalar(_ scalar: UInt32, into out: inout [UInt32]) {
     if scalar < 0x00C0 {
       out.append(scalar)
       return
@@ -171,6 +171,11 @@ enum UnicodeTables {
       decomposeScalar(scalar, into: &out)
     }
 
+    canonicalOrder(&out)
+    return out
+  }
+
+  static func canonicalOrder(_ out: inout [UInt32]) {
     let count = out.count
     var i = 0
     while i < count {
@@ -233,7 +238,6 @@ enum UnicodeTables {
       }
       i = j
     }
-    return out
   }
 
   // MARK: - Pinned Unicode 16.0.0 Tables

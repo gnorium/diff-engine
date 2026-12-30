@@ -12,5 +12,14 @@ public enum DiffSegment: Sendable {
 }
 
 #if SERVER
-  extension DiffSegment: Equatable {}
+  extension DiffSegment: Equatable {
+    public static func == (lhs: DiffSegment, rhs: DiffSegment) -> Bool {
+      switch (lhs, rhs) {
+      case (.unchanged(let a), .unchanged(let b)), (.changed(let a), .changed(let b)):
+        return DiffEngine.same(a, b)
+      default:
+        return false
+      }
+    }
+  }
 #endif
