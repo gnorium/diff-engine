@@ -2,8 +2,8 @@ import Testing
 
 @testable import DiffEngine
 
-@Suite("Wave 38 DiffEngine Performance")
-struct Wave38DiffEnginePerformanceTests {
+@Suite("DiffEngine Performance")
+struct DiffEnginePerformanceTests {
 
   private struct Pair: Equatable {
     let old: Int
@@ -56,7 +56,7 @@ struct Wave38DiffEnginePerformanceTests {
     return out
   }
 
-  // MARK: - Finding #5: Bounded alignment token-comparison work
+  // MARK: - Bounded alignment token-comparison work
 
   @Test func pairsAndLinesBoundTokenComparisonWorkAndFallBackPositionally() {
     let old = String(repeating: "a ", count: 100_000)
@@ -92,7 +92,7 @@ struct Wave38DiffEnginePerformanceTests {
       asPairs(DiffEngine.pairs(overOld, underAdded, markup: false)) == [Pair(old: 0, new: 700)])
   }
 
-  // MARK: - Finding #6: Streaming FNV-1a prefix continuation in markup bag
+  // MARK: - Streaming FNV-1a prefix continuation in markup bag
 
   @Test func markupBagStreamsPrefixHashFastAndBitIdentically() {
     let hugeTag =
@@ -114,8 +114,8 @@ struct Wave38DiffEnginePerformanceTests {
     // opening tags, self-closing tags with edited attributes, comments, CDATA,
     // processing instructions, UTF-8 text, and plain tokenization.
     let samples = [
-      #"<w xml:id="w1" facs="#p1-wz1">hello</w>"#,
-      #"<w xml:id="w1" facs="#p39-wz1">hello</w>"#,
+      ##"<w xml:id="w1" facs="#p1-wz1">hello</w>"##,
+      ##"<w xml:id="w1" facs="#p39-wz1">hello</w>"##,
       #"<zone xml:id="p39-wz107" type="word" points="342.89,386.52 373.89,385.63"/>"#,
       #"<zone xml:id="p39-wz107" type="word" points="342.91,386.52 373.89,385.63"/>"#,
       #"<p title="a>b" data-note='c<d'>café — naïve</p>"#,

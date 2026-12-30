@@ -2,8 +2,8 @@ import Testing
 
 @testable import DiffEngine
 
-@Suite("Wave 16 DiffEngine Hardening")
-struct Wave16DiffEngineTests {
+@Suite("DiffEngine Markup Balancing and Unicode")
+struct DiffMarkupBalancingAndUnicodeTests {
 
   private func marked(_ segments: [DiffSegment]) -> String {
     segments.map { segment in
@@ -18,7 +18,7 @@ struct Wave16DiffEngineTests {
     segments.map(\.text).joined()
   }
 
-  // MARK: - DIFF-01: Bounded Markup Balancing
+  // MARK: - Bounded Markup Balancing
 
   @Test func balancedSlidesSkipsUnbalancedPathologicalTagRunsFast() {
     let old = String(repeating: "<a>", count: 2_000) + "x" + String(repeating: "</a>", count: 2_000)
@@ -93,7 +93,7 @@ struct Wave16DiffEngineTests {
     #expect(short == 0)
   }
 
-  // MARK: - DIFF-02: Pinned Unicode 16.0.0 UAX #29 Tables
+  // MARK: - Pinned Unicode 16.0.0 UAX #29 Tables
 
   @Test func tokenizeBytesMatchesServerTokensAcrossUnicode16Clusters() {
     let samples = [
@@ -143,7 +143,7 @@ struct Wave16DiffEngineTests {
     #expect(UnicodeTables.isIndicConjunctExtend(0x200D))
   }
 
-  // MARK: - DIFF-03: Cross-Platform Canonical (NFD) Lookalike
+  // MARK: - Cross-Platform Canonical (NFD) Lookalike
 
   @Test func looksAlikeAndSkeletonHandleCanonicalEquivalenceAndMixedLookalikes() {
     // Precomposed vs decomposed Latin

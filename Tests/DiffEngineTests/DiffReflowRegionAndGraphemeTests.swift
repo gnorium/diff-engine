@@ -2,15 +2,15 @@ import Testing
 
 @testable import DiffEngine
 
-/// Wave 50 Track B (`WP-50J`, Findings `F26`, `F27`):
-/// - `F26`: Multi-note `DiffEngine.Line` and independent structural vs textual
+/// Regression tests for reflow region metadata and extended-grapheme-safe markup diff boundaries:
+/// - Multi-note `DiffEngine.Line` and independent structural vs textual
 ///   reflow classification so changed figure regions, block boundaries, roles,
 ///   and token formatting are never concealed by adjacent whitespace reflow.
-/// - `F27`: Extended-grapheme-safe markup diff segment boundaries so combining
+/// - Extended-grapheme-safe markup diff segment boundaries so combining
 ///   marks, variation selectors, and prepend characters adjacent to XML tags
 ///   never bisect an extended grapheme cluster of the source string.
-@Suite("Wave 50 DiffEngine Reflow Region and Grapheme Boundaries")
-struct Wave50DiffReflowRegionAndGraphemeTests {
+@Suite("DiffEngine Reflow Region and Grapheme Boundaries")
+struct DiffReflowRegionAndGraphemeTests {
 
   // MARK: - Helpers
 
@@ -40,7 +40,7 @@ struct Wave50DiffReflowRegionAndGraphemeTests {
     }
   }
 
-  // MARK: - F26: Figure Region & Structural Metadata Preserved Across Reflow
+  // MARK: - Figure Region & Structural Metadata Preserved Across Reflow
 
   @Test func figureRegionChangeAdjacentToWhitespaceReflowPreservesRegionNote() {
     let old = [
@@ -249,7 +249,7 @@ struct Wave50DiffReflowRegionAndGraphemeTests {
     #expect(spaceWidthLines[1].content.tokens[0].style == ["space 4 em"])
   }
 
-  // MARK: - F27: Extended-Grapheme-Safe Markup Diff Presentation Boundaries
+  // MARK: - Extended-Grapheme-Safe Markup Diff Presentation Boundaries
 
   @Test func markupRefineNeverSplitsCombiningMarkAfterOpeningTag() {
     let old = "<w>\u{0301}</w>"

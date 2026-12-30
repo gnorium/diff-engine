@@ -46,11 +46,11 @@ public enum DiffEngine {
   /// Maximum combined UTF-8 byte length of a paired `(old, new)` line refined
   /// at token granularity (`refine`, `runs`). Larger pairs fall back directly
   /// to coarse whole-line removed/inserted segments before any tokenization or
-  /// intern-table allocation (`F08`).
+  /// intern-table allocation.
   public static let maxRefinementLineBytes = 16_384
 
   /// Maximum combined token count across a paired `(old, new)` line refined at
-  /// token granularity (`F08`). Streaming tokenization aborts to coarse
+  /// token granularity. Streaming tokenization aborts to coarse
   /// whole-line segments as soon as the cap is exceeded, before interning or
   /// diff tables are allocated.
   public static let maxRefinementTokensPerPair = 4_096
@@ -443,7 +443,7 @@ public enum DiffEngine {
     /// Where it stands in each text, from 1; nil on the side it is not in.
     public let oldNumber: Int?
     public let newNumber: Int?
-    /// All simultaneous classification notes for this line (e.g. `[.region, .spacing]`, `F26`).
+    /// All simultaneous classification notes for this line (e.g. `[.region, .spacing]`).
     public var notes: [Note]
     /// Primary note (first element of `notes`), preserving concise single-note access.
     public var note: Note? { notes.first }
@@ -544,7 +544,7 @@ public enum DiffEngine {
 
   /// Two rendered texts, line by line. Classifies structural changes (figure
   /// regions, block boundaries, roles, styles, formulas) independently from
-  /// textual whitespace reflow and retains all simultaneous change reasons (`F26`).
+  /// textual whitespace reflow and retains all simultaneous change reasons.
   public static func lines(old: [RenderedLine], new: [RenderedLine]) -> [Line<RenderedLine>] {
     unified(
       old, new,
@@ -827,7 +827,7 @@ public enum DiffEngine {
   static let alignableTokenWork = 4_000_000
 
   /// Maximum aggregate bag tokens retained per side in `pairs` before falling
-  /// back to positional pairing (`F08`), preventing multi-line oversized inputs
+  /// back to positional pairing, preventing multi-line oversized inputs
   /// from allocating millions of hashes before DP budget checks.
   private static let alignableBagTokens = 200_000
 
@@ -1229,7 +1229,7 @@ public enum DiffEngine {
   /// `original` (for example, a combining mark immediately following `>` in raw
   /// XML markup such as `<w>\u{0301}</w>`). Any cluster crossed by a boundary
   /// is upgraded whole to `.changed` while preserving exact UTF-8 byte
-  /// reconstruction (`F27`). Pure UTF-8 byte arithmetic (Embedded Swift / WASM safe).
+  /// reconstruction. Pure UTF-8 byte arithmetic (Embedded Swift / WASM safe).
   private static func coalescingSplitGraphemeBoundaries(
     _ segments: [DiffSegment],
     in original: String
@@ -1357,7 +1357,7 @@ public enum DiffEngine {
   /// Enforces `maxRefinementLineBytes` BEFORE tokenization and
   /// `maxRefinementTokensPerPair` during streaming source-backed tokenization,
   /// returning coarse whole-line removed/inserted segments before any intern
-  /// table or diff array allocation when either budget is exceeded (`F08`).
+  /// table or diff array allocation when either budget is exceeded.
   static func operations(old: String, new: String, markup: Bool) -> [(Operation, String)] {
     let oldByteCount = old.utf8.count
     let newByteCount = new.utf8.count
@@ -1545,7 +1545,7 @@ public enum DiffEngine {
   }
 
   /// Refines a paired `(old, new)` rendered line while keeping every `.formula`
-  /// token atomic (`F24`). Whenever old and new formula tokens differ (in text
+  /// token atomic. Whenever old and new formula tokens differ (in text
   /// or style), the complete old formula span and complete new formula span are
   /// marked `.changed` rather than partially matched as ordinary text.
   static func refineRendered(old oldLine: RenderedLine, new newLine: RenderedLine) -> (
@@ -2703,7 +2703,7 @@ public enum DiffEngine {
   static let maxHistogramWorkBudget: Int64 = 64_000_000
 
   /// Computes the bounded histogram work budget in checked `Int64`, saturating
-  /// at `maxHistogramWorkBudget` so spans >= 33,554,432 never trap on WASI32 (`F23`).
+  /// at `maxHistogramWorkBudget` so spans >= 33,554,432 never trap on WASI32.
   static func histogramWorkBudget(oldLen: Int, newLen: Int) -> Int64 {
     let safeOld = oldLen > 0 ? Int64(oldLen) : 0
     let safeNew = newLen > 0 ? Int64(newLen) : 0
@@ -3497,7 +3497,7 @@ public enum DiffEngine {
 
     /// Length-prefixed token-structure fingerprint ignoring figure geometry
     /// (`style` on `.figure`) and text content, used to check whether `.breakKind`
-    /// applies alongside figure-region or spacing/lookalike edits (`F26`).
+    /// applies alongside figure-region or spacing/lookalike edits.
     var nonFigureTokenStructureKey: [UInt8] {
       var bytes: [UInt8] = []
       var activeTextStyle: [String]? = nil
@@ -3533,8 +3533,8 @@ public enum DiffEngine {
 
     /// Block-level structural fingerprint capturing every non-whitespace
     /// presentation fact across a run of rendered lines: block boundaries and
-    /// role transitions (`F22`), figure regions, atomic formulas, non-space
-    /// text styling, and explicitly styled spaces (`F26`).
+    /// role transitions, figure regions, atomic formulas, non-space
+    /// text styling, and explicitly styled spaces.
     private static func structuralBlockSignature(_ lines: [RenderedLine]) -> [UInt8] {
       var bytes: [UInt8] = []
       var activeTextStyle: [String]? = nil
@@ -3613,7 +3613,7 @@ public enum DiffEngine {
     /// True only when `old` and `new` share identical structural metadata
     /// (figure regions, block breaks, roles, formulas, and non-whitespace
     /// styles) so a pure whitespace reflow classification will not conceal any
-    /// structural edit (`F26`).
+    /// structural edit.
     static func canReflow(old: [RenderedLine], new: [RenderedLine]) -> Bool {
       guard !old.isEmpty, !new.isEmpty else { return false }
       if old.count == new.count {

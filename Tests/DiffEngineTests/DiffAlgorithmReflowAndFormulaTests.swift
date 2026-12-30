@@ -2,19 +2,19 @@ import Testing
 
 @testable import DiffEngine
 
-/// Wave 58 Track A (`WP-58B`, Findings `F21`–`F24`, Contract C2):
-/// - `F21`: Ordinary line and token comparisons run budgeted Myers first and
+/// Regression tests for diff algorithm selection, reflow boundaries, checked work budget, and atomic formulas:
+/// - Ordinary line and token comparisons run budgeted Myers first and
 ///   fall back to bounded histogram only after exhausting the Myers budget.
-/// - `F22`: Rendered reflow signatures flush at every block boundary and role
+/// - Rendered reflow signatures flush at every block boundary and role
 ///   transition, encoding `(blockBoundaryIndex, opensBlock, role)`.
-/// - `F23`: Histogram work-budget span and scaling run in checked `Int64`,
+/// - Histogram work-budget span and scaling run in checked `Int64`,
 ///   saturating at `maxHistogramWorkBudget` so WASI32 never traps.
-/// - `F24`: Atomic `.formula` tokens are never split during refinement; when
+/// - Atomic `.formula` tokens are never split during refinement; when
 ///   differing in text or style, both complete formula spans are `.changed`.
-@Suite("Wave 58 DiffEngine Hardening")
-struct Wave58DiffEngineTests {
+@Suite("DiffEngine Algorithm, Reflow, and Formula Boundaries")
+struct DiffAlgorithmReflowAndFormulaTests {
 
-  // MARK: - F21: Budgeted Myers Algorithm Selection & Count/Render Parity
+  // MARK: - Budgeted Myers Algorithm Selection & Count/Render Parity
 
   @Test func repeatedAlternatingLinesUseMinimalTwoEditScript() {
     let oldList = Array(repeating: ["A", "B"], count: 65).flatMap { $0 }
@@ -81,7 +81,7 @@ struct Wave58DiffEngineTests {
     #expect(pair.new == [.unchanged(shared), .changed(" A")])
   }
 
-  // MARK: - F22: Block Boundaries & Role Transitions in Reflow Classification
+  // MARK: - Block Boundaries & Role Transitions in Reflow Classification
 
   @Test func movingTextFromHeadingToBodyIsNotClassifiedAsSpacing() {
     let old = [
@@ -149,7 +149,7 @@ struct Wave58DiffEngineTests {
     #expect(lines.allSatisfy { $0.notes == [.spacing] })
   }
 
-  // MARK: - F23: Checked Int64 Histogram Work Budget
+  // MARK: - Checked Int64 Histogram Work Budget
 
   @Test func histogramWorkBudgetSaturatesInInt64WithoutOverflow() {
     #expect(DiffEngine.histogramWorkBudget(oldLen: 0, newLen: 0) == DiffEngine.minHistogramWorkBudget)
@@ -174,7 +174,7 @@ struct Wave58DiffEngineTests {
         == DiffEngine.maxHistogramWorkBudget)
   }
 
-  // MARK: - F24: Atomic Formula Boundaries Through Refinement
+  // MARK: - Atomic Formula Boundaries Through Refinement
 
   @Test func addingSecondMathMLIdentifierMarksBothWholeFormulasChanged() {
     let oldFormula = "<math><mi>x</mi></math>"

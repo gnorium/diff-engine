@@ -2,11 +2,11 @@ import Testing
 
 @testable import DiffEngine
 
-/// Wave 48 Track A (WP-48B, F08): Verifies pre-tokenization byte and token-count
+/// Verifies pre-tokenization byte and token-count
 /// budgets, source-backed zero-copy token interning, and coarse fallback before
 /// large intermediate allocations.
-@Suite("Wave 48 DiffEngine Token Budget")
-struct Wave48DiffTokenBudgetTests {
+@Suite("DiffEngine Token Budget")
+struct DiffTokenBudgetTests {
 
   private func marked(_ segments: [DiffSegment]) -> String {
     segments.map { segment in
@@ -17,7 +17,7 @@ struct Wave48DiffTokenBudgetTests {
     }.joined()
   }
 
-  // MARK: - 1. F08 Primary Reproducer: Two Disjoint 1 MiB Punctuation-Heavy Lines
+  // MARK: - 1. Two Disjoint 1 MiB Punctuation-Heavy Lines
 
   @Test func twoDisjointOneMiBPunctuationLinesFallBackCoarselyAndFast() {
     let old = String(repeating: "!", count: 1_048_576)
@@ -150,13 +150,13 @@ struct Wave48DiffTokenBudgetTests {
     #expect(marked(prose.new) == "[Gilt]-tooled binding")
 
     let xml = DiffEngine.refine(
-      old: #"<w xml:id="w1" facs="#p1-wz1">alpha</w> <w xml:id="w2">gamma</w>"#,
-      new: #"<w xml:id="w1" facs="#p39-wz1">alpha</w> <w xml:id="w3">beta</w> <w xml:id="w2">gamma</w>"#,
+      old: ##"<w xml:id="w1" facs="#p1-wz1">alpha</w> <w xml:id="w2">gamma</w>"##,
+      new: ##"<w xml:id="w1" facs="#p39-wz1">alpha</w> <w xml:id="w3">beta</w> <w xml:id="w2">gamma</w>"##,
       markup: true)
-    #expect(marked(xml.old) == #"<w xml:id="w1" facs="#[p1]-wz1">alpha</w> <w xml:id="w2">gamma</w>"#)
+    #expect(marked(xml.old) == ##"<w xml:id="w1" facs="#[p1]-wz1">alpha</w> <w xml:id="w2">gamma</w>"##)
     #expect(
       marked(xml.new)
-        == #"<w xml:id="w1" facs="#[p39]-wz1">alpha</w>[ <w xml:id="w3">beta</w>] <w xml:id="w2">gamma</w>"#
+        == ##"<w xml:id="w1" facs="#[p39]-wz1">alpha</w>[ <w xml:id="w3">beta</w>] <w xml:id="w2">gamma</w>"##
     )
 
     // Large identical ASCII prefix + lookalike non-ASCII suffix still detects `.lookalike` fast.
