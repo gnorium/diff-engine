@@ -247,6 +247,150 @@ struct DiffReflowRegionAndGraphemeTests {
     #expect(spaceWidthLines.count == 2)
     #expect(spaceWidthLines[0].content.tokens[0].style == ["space 2 em"])
     #expect(spaceWidthLines[1].content.tokens[0].style == ["space 4 em"])
+    #expect(spaceWidthLines[0].notes.isEmpty)
+    #expect(spaceWidthLines[1].notes.isEmpty)
+  }
+
+  @Test func inlineStyleOrFigureCaptionBoundaryShiftAcrossBreakKindDoesNotReportBreakKind() {
+    let oldStyleShift = [
+      DiffEngine.RenderedLine(
+        tokens: [.init(text: "hello ", style: ["italic"]), .init(text: "world")],
+        opensBlock: true)
+    ]
+    let newStyleShift = [
+      DiffEngine.RenderedLine(
+        tokens: [.init(text: "h", style: ["italic"]), .init(text: "ello world")],
+        opensBlock: false)
+    ]
+    let styleShiftLines = DiffEngine.lines(old: oldStyleShift, new: newStyleShift)
+    #expect(styleShiftLines.count == 2)
+    #expect(!styleShiftLines[0].hasNote(.breakKind))
+    #expect(styleShiftLines[0].notes.isEmpty)
+    #expect(styleShiftLines[1].notes.isEmpty)
+
+    let oldFigureBoundary = [
+      DiffEngine.RenderedLine(
+        tokens: [
+          .init(kind: .figure, text: "Fig", style: ["region 1,1,2,2"]),
+          .init(text: " 1"),
+        ],
+        opensBlock: true, role: "figure")
+    ]
+    let newFigureBoundary = [
+      DiffEngine.RenderedLine(
+        tokens: [
+          .init(kind: .figure, text: "Fig 1", style: ["region 1,1,2,2"]),
+          .init(text: ""),
+        ],
+        opensBlock: false, role: "figure")
+    ]
+    let figureBoundaryLines = DiffEngine.lines(old: oldFigureBoundary, new: newFigureBoundary)
+    #expect(figureBoundaryLines.count == 2)
+    #expect(!figureBoundaryLines[0].hasNote(.breakKind))
+    #expect(figureBoundaryLines[0].notes.isEmpty)
+
+    // Matching inline style + lookalike dash + break-kind change reports both notes.
+    let oldLookalikeBreak = [
+      DiffEngine.RenderedLine(
+        tokens: [.init(text: "1603\u{2013}5", style: ["italic"])],
+        opensBlock: true)
+    ]
+    let newLookalikeBreak = [
+      DiffEngine.RenderedLine(
+        tokens: [.init(text: "1603\u{2014}5", style: ["italic"])],
+        opensBlock: false)
+    ]
+    let lookalikeBreakLines = DiffEngine.lines(old: oldLookalikeBreak, new: newLookalikeBreak)
+    #expect(lookalikeBreakLines.count == 2)
+    #expect(lookalikeBreakLines[0].notes == [.breakKind, .lookalike])
+    #expect(lookalikeBreakLines[1].notes == [.breakKind, .lookalike])
+  }
+
+  @Test func roleOrInlineStyleChangeAlongsideSpacingOrLookalikeSuppressesTextOnlyNotes() {
+    let roleSpacingLines = DiffEngine.lines(
+      old: [DiffEngine.RenderedLine(tokens: [.init(text: "a  b")], role: "stage")],
+      new: [DiffEngine.RenderedLine(tokens: [.init(text: "a b")], role: "speaker")])
+    #expect(roleSpacingLines.count == 2)
+    #expect(roleSpacingLines[0].notes.isEmpty)
+    #expect(roleSpacingLines[1].notes.isEmpty)
+
+    let roleLookalikeLines = DiffEngine.lines(
+      old: [DiffEngine.RenderedLine(tokens: [.init(text: "1603\u{2013}5")], role: "heading")],
+      new: [DiffEngine.RenderedLine(tokens: [.init(text: "1603\u{2014}5")], role: "")])
+    #expect(roleLookalikeLines.count == 2)
+    #expect(roleLookalikeLines[0].notes.isEmpty)
+    #expect(roleLookalikeLines[1].notes.isEmpty)
+
+    let styleSpacingLines = DiffEngine.lines(
+      old: [DiffEngine.RenderedLine(tokens: [.init(text: "a  b", style: ["italic"])])],
+      new: [DiffEngine.RenderedLine(tokens: [.init(text: "a b")])])
+    #expect(styleSpacingLines.count == 2)
+    #expect(styleSpacingLines[0].notes.isEmpty)
+    #expect(styleSpacingLines[1].notes.isEmpty)
+
+    let styleLookalikeLines = DiffEngine.lines(
+      old: [DiffEngine.RenderedLine(tokens: [.init(text: "1603\u{2013}5", style: ["italic"])])],
+      new: [DiffEngine.RenderedLine(tokens: [.init(text: "1603\u{2014}5")])])
+    #expect(styleLookalikeLines.count == 2)
+    #expect(styleLookalikeLines[0].notes.isEmpty)
+    #expect(styleLookalikeLines[1].notes.isEmpty)
+
+    let styleBoundaryLookalikeLines = DiffEngine.lines(
+      old: [DiffEngine.RenderedLine(tokens: [.init(text: "1603\u{2013}", style: ["italic"]), .init(text: "5")])],
+      new: [DiffEngine.RenderedLine(tokens: [.init(text: "1603", style: ["italic"]), .init(text: "\u{2014}5")])])
+    #expect(styleBoundaryLookalikeLines.count == 2)
+    #expect(styleBoundaryLookalikeLines[0].notes.isEmpty)
+    #expect(styleBoundaryLookalikeLines[1].notes.isEmpty)
+  }
+
+  @Test func styledWhitespaceBoundaryChangesAreNotMaskedAsPureReflow() {
+    let oldTrailing = [
+      DiffEngine.RenderedLine(tokens: [.init(text: "a ", style: ["underline"]), .init(text: "b")])
+    ]
+    let newTrailing = [
+      DiffEngine.RenderedLine(tokens: [.init(text: "a", style: ["underline"]), .init(text: " b")])
+    ]
+    #expect(!DiffEngine.RenderedLine.canReflow(old: oldTrailing, new: newTrailing))
+    let trailingLines = DiffEngine.lines(old: oldTrailing, new: newTrailing)
+    #expect(trailingLines.count == 2)
+    #expect(trailingLines[0].notes.isEmpty)
+
+    // Styled trailing space shift paired with double-space change still suppresses `.spacing`.
+    let oldTrailingDouble = [
+      DiffEngine.RenderedLine(tokens: [.init(text: "a  ", style: ["underline"]), .init(text: "b")])
+    ]
+    #expect(!DiffEngine.RenderedLine.canReflow(old: oldTrailingDouble, new: newTrailing))
+    let trailingDoubleLines = DiffEngine.lines(old: oldTrailingDouble, new: newTrailing)
+    #expect(trailingDoubleLines.count == 2)
+    #expect(trailingDoubleLines[0].notes.isEmpty)
+
+    let oldLeading = [
+      DiffEngine.RenderedLine(tokens: [.init(text: "a"), .init(text: " b", style: ["underline"])])
+    ]
+    let newLeading = [
+      DiffEngine.RenderedLine(tokens: [.init(text: "a "), .init(text: "b", style: ["underline"])])
+    ]
+    #expect(!DiffEngine.RenderedLine.canReflow(old: oldLeading, new: newLeading))
+
+    let oldContinuous = [
+      DiffEngine.RenderedLine(tokens: [.init(text: "a b", style: ["underline"])])
+    ]
+    let newSplit = [
+      DiffEngine.RenderedLine(tokens: [
+        .init(text: "a", style: ["underline"]),
+        .init(text: " "),
+        .init(text: "b", style: ["underline"]),
+      ])
+    ]
+    #expect(!DiffEngine.RenderedLine.canReflow(old: oldContinuous, new: newSplit))
+
+    let newRemovedSpace = [
+      DiffEngine.RenderedLine(tokens: [.init(text: "ab", style: ["underline"])])
+    ]
+    #expect(!DiffEngine.RenderedLine.canReflow(old: oldContinuous, new: newRemovedSpace))
+    let removedSpaceLines = DiffEngine.lines(old: oldContinuous, new: newRemovedSpace)
+    #expect(removedSpaceLines.count == 2)
+    #expect(removedSpaceLines[0].notes.isEmpty)
   }
 
   // MARK: - Extended-Grapheme-Safe Markup Diff Presentation Boundaries

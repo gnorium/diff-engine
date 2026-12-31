@@ -47,6 +47,45 @@ struct DiffXMLTokenTests {
     checkTokens("a<w", ["a", "<", "w"])
   }
 
+  @Test func bareLessThanBeforeApostrophesEntitiesAndGreaterThanPreservesMarkup() {
+    checkTokens(
+      "x < y don't <w>z</w>",
+      ["x", " ", "<", " ", "y", " ", "don", "'", "t", " ", "<w>", "z", "</w>"])
+    checkTokens(
+      "x < y &amp; <w>z</w>",
+      ["x", " ", "<", " ", "y", " ", "&amp;", " ", "<w>", "z", "</w>"])
+    checkTokens(
+      "x < y > <w>z</w>",
+      ["x", " ", "<", " ", "y", " ", ">", " ", "<w>", "z", "</w>"])
+    checkTokens(
+      "x <y &amp; <w>z</w>",
+      ["x", " ", "<", "y", " ", "&amp;", " ", "<w>", "z", "</w>"])
+    checkTokens(
+      "x </ y > <w>z</w>",
+      ["x", " ", "<", "/", " ", "y", " ", ">", " ", "<w>", "z", "</w>"])
+    checkTokens(
+      "x <5 > <w>z</w>",
+      ["x", " ", "<", "5", " ", ">", " ", "<w>", "z", "</w>"])
+    checkTokens("<नाम>a</नाम>", ["<नाम>", "a", "</नाम>"])
+
+    let contractionPair = DiffEngine.refine(
+      old: "x < y don't <w>a</w>",
+      new: "x < y don't <w>b</w>",
+      markup: true)
+    #expect(contractionPair.old == [.unchanged("x < y don't <w>"), .changed("a"), .unchanged("</w>")])
+    #expect(contractionPair.new == [.unchanged("x < y don't <w>"), .changed("b"), .unchanged("</w>")])
+
+    let entityPair = DiffEngine.refine(
+      old: "x < y &amp; <w>z</w>",
+      new: "x < y &lt; <w>z</w>",
+      markup: true)
+    #expect(entityPair.old == [.unchanged("x < y "), .changed("&amp;"), .unchanged(" <w>z</w>")])
+    #expect(entityPair.new == [.unchanged("x < y "), .changed("&lt;"), .unchanged(" <w>z</w>")])
+
+    #expect(!DiffEngine.hasUnclosedTag("x < y don't "))
+    #expect(DiffEngine.hasUnclosedTag("x <w title='a"))
+  }
+
   @Test func declarationsKeepInternalSubsetsWithQuotesCommentsAndInstructions() {
     let dtd = #"<!DOCTYPE TEI [<!ENTITY a "a>b"><!-- ]> --><?pi ]> ?><!ELEMENT TEI (#PCDATA)>]>"#
     var source = dtd

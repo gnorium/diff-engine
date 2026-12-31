@@ -485,21 +485,63 @@ public enum DiffEngine {
       if x.hasFigure && y.hasFigure && x.figureGeometryKey != y.figureGeometryKey {
         out.append(.region)
       }
+      let sameRole = same(x.role, y.role)
+      let before = x.text
+      let after = y.text
+      let sameText = same(before, after)
+      let textNote = sameText ? nil : note(before, after)
       if x.opensBlock != y.opensBlock {
-        if x.bodyKey == y.bodyKey
-          || (same(x.role, y.role)
-            && (same(x.text, y.text) || withoutSpacesEqual(x.text, y.text) || looksAlike(x.text, y.text))
-            && x.nonFigureTokenStructureKey == y.nonFigureTokenStructureKey)
-        {
+        let breakKindMatches: Bool
+        if x.bodyKey == y.bodyKey {
+          breakKindMatches = true
+        } else if sameRole {
+          if sameText {
+            breakKindMatches =
+              x.nonFigureTokenStructureKey(foldLookalikes: false)
+              == y.nonFigureTokenStructureKey(foldLookalikes: false)
+          } else if let textNote {
+            switch textNote {
+            case .spacing:
+              breakKindMatches =
+                x.nonFigureTokenStructureKey(foldLookalikes: false)
+                == y.nonFigureTokenStructureKey(foldLookalikes: false)
+            case .lookalike:
+              breakKindMatches =
+                x.nonFigureTokenStructureKey(foldLookalikes: true)
+                == y.nonFigureTokenStructureKey(foldLookalikes: true)
+            case .region, .breakKind:
+              breakKindMatches = false
+            }
+          } else {
+            breakKindMatches = false
+          }
+        } else {
+          breakKindMatches = false
+        }
+        if breakKindMatches {
           out.append(.breakKind)
         }
       }
-      // A change inside an atomic formula is a formula edit, even if the
-      // concatenated text differs only in whitespace or a look-alike scalar.
-      let before = x.text
-      let after = y.text
-      if !same(before, after), x.sameFormulas(as: y), let textNote = note(before, after) {
-        out.append(textNote)
+      // Text-only spacing and look-alike notes apply only when role, atomic
+      // formulas, and non-figure token/style structure also match, so a role
+      // or formatting edit is never mislabeled as spacing or look-alike alone.
+      if let textNote, sameRole, x.sameFormulas(as: y) {
+        let structureMatches: Bool
+        switch textNote {
+        case .spacing:
+          structureMatches =
+            x.nonFigureTokenStructureKey(foldLookalikes: false)
+            == y.nonFigureTokenStructureKey(foldLookalikes: false)
+        case .lookalike:
+          structureMatches =
+            x.nonFigureTokenStructureKey(foldLookalikes: true)
+            == y.nonFigureTokenStructureKey(foldLookalikes: true)
+        case .region, .breakKind:
+          structureMatches = false
+        }
+        if structureMatches {
+          out.append(textNote)
+        }
       }
       return out
     }
@@ -2094,11 +2136,29 @@ public enum DiffEngine {
     return nil
   }
 
+  /// Validates whether `<` at `start` can legally open XML markup:
+  /// `!` (declaration/comment/CDATA), `?` (processing instruction),
+  /// `/` followed by `isNameStart` (end tag), or `isNameStart` (start tag).
+  private static func isValidTagStart(_ bytes: [UInt8], at start: Int) -> Bool {
+    guard start + 1 < bytes.count else { return false }
+    switch bytes[start + 1] {
+    case 0x21, 0x3F:
+      return true
+    case 0x2F:
+      guard let first = decodeUTF8Scalar(bytes, at: start + 2) else { return false }
+      return isNameStart(first.scalar)
+    default:
+      guard let first = decodeUTF8Scalar(bytes, at: start + 1) else { return false }
+      return isNameStart(first.scalar)
+    }
+  }
+
   /// A failed scan resumes at the next unquoted '<' or the end, so malformed
   /// input never causes repeated scans of the same suffix.
   private static func tagEnd(_ bytes: [UInt8], at start: Int) -> (end: Int, complete: Bool) {
     let n = bytes.count
     guard start + 1 < n else { return (n, false) }
+    guard isValidTagStart(bytes, at: start) else { return (start + 1, false) }
     let declaration = bytes[start + 1] == 0x21
     if declaration && bytes[start...].starts(with: Array("<![CDATA[".utf8)) {
       let end = terminatorEnd(bytes, from: start + 9, matching: [0x5D, 0x5D, 0x3E])
@@ -2157,7 +2217,21 @@ public enum DiffEngine {
       } else if tags && bytes[i] == 0x3C {
         let tag = tagEnd(bytes, at: i)
         if !tag.complete {
-          i = tag.end
+          // A failed tag scan can span past `&...;` references before reaching
+          // the next `<` or end of line. Scan the skipped span once for entity
+          // references so entities stay atomic while keeping overall O(N) time.
+          var j = i + 1
+          while j < tag.end {
+            if bytes[j] == 0x26, let ref = referenceEnd(bytes, at: j) {
+              if j > start && !emit(start, j, false) { return false }
+              if !emit(j, ref, true) { return false }
+              start = ref
+              j = ref
+              continue
+            }
+            j += 1
+          }
+          i = tag.end > j ? tag.end : j
           continue
         }
         end = tag.end
@@ -3359,50 +3433,68 @@ public enum DiffEngine {
       return true
     }
 
-    /// Length-prefixed token-structure fingerprint ignoring figure geometry
-    /// (`style` on `.figure`) and text content, used to check whether `.breakKind`
-    /// applies alongside figure-region or spacing/lookalike edits.
-    var nonFigureTokenStructureKey: [UInt8] {
-      var bytes: [UInt8] = []
-      var activeTextStyle: [String]? = nil
-      func flushTextStyle() {
-        guard let style = activeTextStyle else { return }
-        bytes.append(1)
-        DiffEngine.appendVarint(style.count, to: &bytes)
-        for name in style { DiffEngine.appendLengthPrefixed(name, to: &bytes) }
-        activeTextStyle = nil
-      }
-      for token in tokens {
-        switch token.kind {
-        case .text:
-          if let current = activeTextStyle, Self.sameStyle(current, token.style) {
-            continue
+    private static func analyzeTextToken(
+      _ text: String, foldLookalikes: Bool
+    ) -> (nonSpace: [UInt8], hasLeadingSpace: Bool, hasTrailingSpace: Bool, hasInternalSpace: Bool) {
+      let utf8 = Array(text.utf8)
+      let count = utf8.count
+      var nonSpace: [UInt8] = []
+      if !foldLookalikes { nonSpace.reserveCapacity(count) }
+      var seenNonSpace = false
+      var hasLeadingSpace = false
+      var hasInternalSpace = false
+      var pendingSpace = false
+      var spanStart = -1
+      var i = 0
+      while i < count {
+        let next = DiffEngine.nextGraphemeClusterEnd(in: utf8, from: i)
+        if case .space = DiffEngine.clusterClass(in: utf8, from: i, to: next) {
+          if spanStart >= 0 {
+            if foldLookalikes {
+              DiffEngine.appendSkeletonBytes(from: utf8, start: spanStart, end: i, to: &nonSpace)
+            } else {
+              nonSpace.append(contentsOf: utf8[spanStart..<i])
+            }
+            spanStart = -1
           }
-          flushTextStyle()
-          activeTextStyle = token.style
-        case .formula:
-          flushTextStyle()
-          bytes.append(2)
-          DiffEngine.appendVarint(token.style.count, to: &bytes)
-          for name in token.style { DiffEngine.appendLengthPrefixed(name, to: &bytes) }
-          DiffEngine.appendLengthPrefixed(token.text, to: &bytes)
-        case .figure:
-          flushTextStyle()
-          bytes.append(3)
+          if !seenNonSpace {
+            hasLeadingSpace = true
+          } else {
+            pendingSpace = true
+          }
+        } else {
+          if pendingSpace {
+            hasInternalSpace = true
+            pendingSpace = false
+          }
+          seenNonSpace = true
+          if spanStart < 0 { spanStart = i }
+        }
+        i = next
+      }
+      if spanStart >= 0 {
+        if foldLookalikes {
+          DiffEngine.appendSkeletonBytes(from: utf8, start: spanStart, end: count, to: &nonSpace)
+        } else {
+          nonSpace.append(contentsOf: utf8[spanStart..<count])
         }
       }
-      flushTextStyle()
-      return bytes
+      return (nonSpace, hasLeadingSpace, pendingSpace, hasInternalSpace)
     }
 
-    /// Block-level structural fingerprint capturing every non-whitespace
-    /// presentation fact across a run of rendered lines: block boundaries and
-    /// role transitions, figure regions, atomic formulas, non-space
-    /// text styling, and explicitly styled spaces.
-    private static func structuralBlockSignature(_ lines: [RenderedLine]) -> [UInt8] {
+    private static func encodeStructure(
+      _ lines: [RenderedLine],
+      includeBlockBoundaries: Bool,
+      includeFigureGeometry: Bool,
+      foldLookalikes: Bool
+    ) -> [UInt8] {
       var bytes: [UInt8] = []
       var activeTextStyle: [String]? = nil
       var activeTextNonSpace: [UInt8] = []
+      var activeLeadingSpace = false
+      var activeTrailingSpace = false
+      var activeInternalSpace = false
+      var crossedLineBreak = false
       var blockBoundaryIndex = 0
       var hasPreviousRole = false
       var previousRole = ""
@@ -3413,11 +3505,26 @@ public enum DiffEngine {
           bytes.append(1)
           DiffEngine.appendVarint(style.count, to: &bytes)
           for name in style { DiffEngine.appendLengthPrefixed(name, to: &bytes) }
+          if !style.isEmpty {
+            let flags: UInt8 =
+              (activeLeadingSpace ? 1 : 0)
+              | (activeTrailingSpace ? 2 : 0)
+              | (activeInternalSpace ? 4 : 0)
+            bytes.append(flags)
+          }
           DiffEngine.appendVarint(activeTextNonSpace.count, to: &bytes)
           bytes.append(contentsOf: activeTextNonSpace)
+        } else if !style.isEmpty && (activeLeadingSpace || activeTrailingSpace) {
+          bytes.append(4)
+          DiffEngine.appendVarint(style.count, to: &bytes)
+          for name in style { DiffEngine.appendLengthPrefixed(name, to: &bytes) }
         }
         activeTextStyle = nil
         activeTextNonSpace.removeAll(keepingCapacity: true)
+        activeLeadingSpace = false
+        activeTrailingSpace = false
+        activeInternalSpace = false
+        crossedLineBreak = false
       }
 
       func emitBlockBoundary(opensBlock: Bool, role: String) {
@@ -3431,18 +3538,26 @@ public enum DiffEngine {
         previousRole = role
       }
 
-      for line in lines {
-        if !hasPreviousRole || line.opensBlock || !DiffEngine.same(line.role, previousRole) {
-          emitBlockBoundary(opensBlock: line.opensBlock, role: line.role)
+      for (lineIndex, line) in lines.enumerated() {
+        if includeBlockBoundaries {
+          if !hasPreviousRole || line.opensBlock || !DiffEngine.same(line.role, previousRole) {
+            emitBlockBoundary(opensBlock: line.opensBlock, role: line.role)
+          } else if lineIndex > 0, let curStyle = activeTextStyle, !curStyle.isEmpty,
+            !activeTextNonSpace.isEmpty
+          {
+            crossedLineBreak = true
+          }
         }
         for token in line.tokens {
           switch token.kind {
           case .figure:
             flushTextRun()
             bytes.append(3)
-            DiffEngine.appendVarint(token.style.count, to: &bytes)
-            for name in token.style { DiffEngine.appendLengthPrefixed(name, to: &bytes) }
-            let captionNonSpace = DiffEngine.withoutSpaces(token.text)
+            if includeFigureGeometry {
+              DiffEngine.appendVarint(token.style.count, to: &bytes)
+              for name in token.style { DiffEngine.appendLengthPrefixed(name, to: &bytes) }
+            }
+            let captionNonSpace = analyzeTextToken(token.text, foldLookalikes: foldLookalikes).nonSpace
             DiffEngine.appendVarint(captionNonSpace.count, to: &bytes)
             bytes.append(contentsOf: captionNonSpace)
           case .formula:
@@ -3452,26 +3567,74 @@ public enum DiffEngine {
             for name in token.style { DiffEngine.appendLengthPrefixed(name, to: &bytes) }
             DiffEngine.appendLengthPrefixed(token.text, to: &bytes)
           case .text:
-            let nonSpace = DiffEngine.withoutSpaces(token.text)
-            if nonSpace.isEmpty {
-              if !token.style.isEmpty {
-                flushTextRun()
-                bytes.append(4)
-                DiffEngine.appendVarint(token.style.count, to: &bytes)
-                for name in token.style { DiffEngine.appendLengthPrefixed(name, to: &bytes) }
+            let analyzed = analyzeTextToken(token.text, foldLookalikes: foldLookalikes)
+            if analyzed.nonSpace.isEmpty {
+              if token.style.isEmpty {
+                // An unstyled space between styled runs breaks styling continuity
+                // (for example, un-underlined whitespace between underlined words).
+                if analyzed.hasLeadingSpace, let curStyle = activeTextStyle, !curStyle.isEmpty {
+                  flushTextRun()
+                }
+              } else if analyzed.hasLeadingSpace {
+                if let curStyle = activeTextStyle, Self.sameStyle(curStyle, token.style),
+                  !activeTextNonSpace.isEmpty
+                {
+                  activeTrailingSpace = true
+                  crossedLineBreak = false
+                } else {
+                  flushTextRun()
+                  activeTextStyle = token.style
+                  activeLeadingSpace = true
+                }
               }
             } else if let curStyle = activeTextStyle, Self.sameStyle(curStyle, token.style) {
-              activeTextNonSpace.append(contentsOf: nonSpace)
+              if activeTextNonSpace.isEmpty {
+                activeLeadingSpace = activeLeadingSpace || analyzed.hasLeadingSpace
+              } else if activeTrailingSpace || analyzed.hasLeadingSpace || crossedLineBreak {
+                activeInternalSpace = true
+              }
+              activeTextNonSpace.append(contentsOf: analyzed.nonSpace)
+              activeTrailingSpace = analyzed.hasTrailingSpace
+              activeInternalSpace = activeInternalSpace || analyzed.hasInternalSpace
+              crossedLineBreak = false
             } else {
               flushTextRun()
               activeTextStyle = token.style
-              activeTextNonSpace = nonSpace
+              activeTextNonSpace = analyzed.nonSpace
+              activeLeadingSpace = analyzed.hasLeadingSpace
+              activeTrailingSpace = analyzed.hasTrailingSpace
+              activeInternalSpace = analyzed.hasInternalSpace
+              crossedLineBreak = false
             }
           }
         }
       }
       flushTextRun()
       return bytes
+    }
+
+    /// Length-prefixed token-structure fingerprint ignoring figure geometry
+    /// (`style` on `.figure`) while preserving each styled `.text` run's
+    /// normalized non-space content, styled-whitespace boundaries, `.formula`
+    /// tokens, and `.figure` caption content.
+    func nonFigureTokenStructureKey(foldLookalikes: Bool = false) -> [UInt8] {
+      Self.encodeStructure(
+        [self],
+        includeBlockBoundaries: false,
+        includeFigureGeometry: false,
+        foldLookalikes: foldLookalikes)
+    }
+
+    /// Block-level structural fingerprint capturing every non-whitespace
+    /// presentation fact across a run of rendered lines: block boundaries and
+    /// role transitions, figure regions, atomic formulas, styled text runs,
+    /// and styled whitespace boundaries.
+    private static func structuralBlockSignature(_ lines: [RenderedLine]) -> [UInt8] {
+      encodeStructure(
+        lines,
+        includeBlockBoundaries: true,
+        includeFigureGeometry: true,
+        foldLookalikes: false)
     }
 
     /// True only when `old` and `new` share identical structural metadata
@@ -3574,6 +3737,16 @@ public enum DiffEngine {
     var result: [UInt32] = []
     while let scalar = iterator.next() { result.append(scalar) }
     return result
+  }
+
+  private static func appendSkeletonBytes(
+    from bytes: [UInt8], start: Int, end: Int, to out: inout [UInt8]
+  ) {
+    let slice = String(decoding: bytes[start..<end], as: UTF8.self)
+    var iterator = SkeletonIterator(slice)
+    while let scalar = iterator.next() {
+      appendVarint(Int(scalar), to: &out)
+    }
   }
 
   /// A whitespace base with a combining mark, or with a preceding Prepend,
