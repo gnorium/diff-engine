@@ -460,7 +460,7 @@ public enum DiffEngine {
       a, b, script: computeEdits(old: a, new: b, useHistogram: false, bytes: { $0.utf8 }),
       text: { $0 }, pairText: { $0 }, markup: markup, canReflow: { _, _ in true }, refinePair: nil
     ) { x, y in
-      if let n = note(x, y) { return [n] }
+      if let n = note(x, y, markup: markup) { return [n] }
       return []
     }
   }
@@ -661,7 +661,9 @@ public enum DiffEngine {
       // The same text, changed only in how it is set (its style, a
       // figure's region, the kind of break): the pairs say how.
       guard !same(before, after) else { return nil }
-      guard withoutSpacesEqual(before, after) else { return nil }
+      guard markup ? markupSpacingEqual(before, after) : withoutSpacesEqual(before, after) else {
+        return nil
+      }
       let removedItems = removed.map { a[$0] }
       let addedItems = added.map { b[$0] }
       guard canReflow(removedItems, addedItems) else { return nil }
@@ -770,8 +772,10 @@ public enum DiffEngine {
         let (w2, ov2) = newTokenTotal.multipliedReportingOverflow(by: removed.count)
         let (totalWork, ov3) = w1.addingReportingOverflow(w2)
         if !ov1 && !ov2 && !ov3 && totalWork <= alignableTokenWork {
+          let (oldSkeletonID, newSkeletonID) = canonicalSkeletonIDs(removed, added)
           let width = added.count + 1
-          var score = [Double](repeating: 0, count: (removed.count + 1) * width)
+          var exactScore = [Double](repeating: 0, count: (removed.count + 1) * width)
+          var skeletonScore = [Int](repeating: 0, count: (removed.count + 1) * width)
           var like = [Double](repeating: 0, count: removed.count * added.count)
           for i in 0..<removed.count {
             for j in 0..<added.count {
@@ -780,21 +784,53 @@ public enum DiffEngine {
           }
           for i in 1...removed.count {
             for j in 1...added.count {
-              var best = max(score[(i - 1) * width + j], score[i * width + j - 1])
+              let upIdx = (i - 1) * width + j
+              let leftIdx = i * width + j - 1
+              var bestExact = exactScore[upIdx]
+              var bestSkeleton = skeletonScore[upIdx]
+              if exactScore[leftIdx] > bestExact
+                || (exactScore[leftIdx] == bestExact && skeletonScore[leftIdx] > bestSkeleton)
+              {
+                bestExact = exactScore[leftIdx]
+                bestSkeleton = skeletonScore[leftIdx]
+              }
               let together = like[(i - 1) * added.count + j - 1]
-              if together > 0 { best = max(best, score[(i - 1) * width + j - 1] + together) }
-              score[i * width + j] = best
+              let skelBonus =
+                (oldSkeletonID[i - 1] >= 0 && oldSkeletonID[i - 1] == newSkeletonID[j - 1]) ? 1 : 0
+              if together > 0 || skelBonus > 0 {
+                let diagIdx = (i - 1) * width + j - 1
+                let candExact = exactScore[diagIdx] + together
+                let candSkeleton = skeletonScore[diagIdx] + skelBonus
+                if candExact > bestExact
+                  || (candExact == bestExact && candSkeleton > bestSkeleton)
+                {
+                  bestExact = candExact
+                  bestSkeleton = candSkeleton
+                }
+              }
+              exactScore[i * width + j] = bestExact
+              skeletonScore[i * width + j] = bestSkeleton
             }
           }
           var i = removed.count
           var j = added.count
           while i > 0 && j > 0 {
+            let curIdx = i * width + j
+            let diagIdx = (i - 1) * width + j - 1
+            let upIdx = (i - 1) * width + j
             let together = like[(i - 1) * added.count + j - 1]
-            if together > 0 && score[i * width + j] == score[(i - 1) * width + j - 1] + together {
+            let skelBonus =
+              (oldSkeletonID[i - 1] >= 0 && oldSkeletonID[i - 1] == newSkeletonID[j - 1]) ? 1 : 0
+            if (together > 0 || skelBonus > 0)
+              && exactScore[curIdx] == exactScore[diagIdx] + together
+              && skeletonScore[curIdx] == skeletonScore[diagIdx] + skelBonus
+            {
               anchors.append((i - 1, j - 1))
               i -= 1
               j -= 1
-            } else if score[i * width + j] == score[(i - 1) * width + j] {
+            } else if exactScore[curIdx] == exactScore[upIdx]
+              && skeletonScore[curIdx] == skeletonScore[upIdx]
+            {
               i -= 1
             } else {
               j -= 1
@@ -1099,8 +1135,12 @@ public enum DiffEngine {
   }
 
   /// The note two differing lines of text earn, if any.
-  static func note(_ a: String, _ b: String) -> Note? {
-    if withoutSpacesEqual(a, b) { return .spacing }
+  static func note(_ a: String, _ b: String, markup: Bool = false) -> Note? {
+    if markup {
+      if markupSpacingEqual(a, b) { return .spacing }
+    } else if withoutSpacesEqual(a, b) {
+      return .spacing
+    }
     if looksAlike(a, b) { return .lookalike }
     return nil
   }
@@ -3433,10 +3473,9 @@ public enum DiffEngine {
       return true
     }
 
-    private static func analyzeTextToken(
-      _ text: String, foldLookalikes: Bool
+    private static func analyzeTextBytes(
+      _ utf8: [UInt8], foldLookalikes: Bool
     ) -> (nonSpace: [UInt8], hasLeadingSpace: Bool, hasTrailingSpace: Bool, hasInternalSpace: Bool) {
-      let utf8 = Array(text.utf8)
       let count = utf8.count
       var nonSpace: [UInt8] = []
       if !foldLookalikes { nonSpace.reserveCapacity(count) }
@@ -3490,41 +3529,36 @@ public enum DiffEngine {
     ) -> [UInt8] {
       var bytes: [UInt8] = []
       var activeTextStyle: [String]? = nil
-      var activeTextNonSpace: [UInt8] = []
-      var activeLeadingSpace = false
-      var activeTrailingSpace = false
-      var activeInternalSpace = false
-      var crossedLineBreak = false
+      var activeRawText: [UInt8] = []
+      var pendingLineBreak = false
       var blockBoundaryIndex = 0
       var hasPreviousRole = false
       var previousRole = ""
 
       func flushTextRun() {
         guard let style = activeTextStyle else { return }
-        if !activeTextNonSpace.isEmpty {
+        let analyzed = analyzeTextBytes(activeRawText, foldLookalikes: foldLookalikes)
+        if !analyzed.nonSpace.isEmpty {
           bytes.append(1)
           DiffEngine.appendVarint(style.count, to: &bytes)
           for name in style { DiffEngine.appendLengthPrefixed(name, to: &bytes) }
           if !style.isEmpty {
             let flags: UInt8 =
-              (activeLeadingSpace ? 1 : 0)
-              | (activeTrailingSpace ? 2 : 0)
-              | (activeInternalSpace ? 4 : 0)
+              (analyzed.hasLeadingSpace ? 1 : 0)
+              | (analyzed.hasTrailingSpace ? 2 : 0)
+              | (analyzed.hasInternalSpace ? 4 : 0)
             bytes.append(flags)
           }
-          DiffEngine.appendVarint(activeTextNonSpace.count, to: &bytes)
-          bytes.append(contentsOf: activeTextNonSpace)
-        } else if !style.isEmpty && (activeLeadingSpace || activeTrailingSpace) {
+          DiffEngine.appendVarint(analyzed.nonSpace.count, to: &bytes)
+          bytes.append(contentsOf: analyzed.nonSpace)
+        } else if !style.isEmpty && (analyzed.hasLeadingSpace || analyzed.hasTrailingSpace) {
           bytes.append(4)
           DiffEngine.appendVarint(style.count, to: &bytes)
           for name in style { DiffEngine.appendLengthPrefixed(name, to: &bytes) }
         }
         activeTextStyle = nil
-        activeTextNonSpace.removeAll(keepingCapacity: true)
-        activeLeadingSpace = false
-        activeTrailingSpace = false
-        activeInternalSpace = false
-        crossedLineBreak = false
+        activeRawText.removeAll(keepingCapacity: true)
+        pendingLineBreak = false
       }
 
       func emitBlockBoundary(opensBlock: Bool, role: String) {
@@ -3542,10 +3576,8 @@ public enum DiffEngine {
         if includeBlockBoundaries {
           if !hasPreviousRole || line.opensBlock || !DiffEngine.same(line.role, previousRole) {
             emitBlockBoundary(opensBlock: line.opensBlock, role: line.role)
-          } else if lineIndex > 0, let curStyle = activeTextStyle, !curStyle.isEmpty,
-            !activeTextNonSpace.isEmpty
-          {
-            crossedLineBreak = true
+          } else if lineIndex > 0, let _ = activeTextStyle, !activeRawText.isEmpty {
+            pendingLineBreak = true
           }
         }
         for token in line.tokens {
@@ -3557,7 +3589,9 @@ public enum DiffEngine {
               DiffEngine.appendVarint(token.style.count, to: &bytes)
               for name in token.style { DiffEngine.appendLengthPrefixed(name, to: &bytes) }
             }
-            let captionNonSpace = analyzeTextToken(token.text, foldLookalikes: foldLookalikes).nonSpace
+            let captionNonSpace = analyzeTextBytes(
+              Array(token.text.utf8), foldLookalikes: foldLookalikes
+            ).nonSpace
             DiffEngine.appendVarint(captionNonSpace.count, to: &bytes)
             bytes.append(contentsOf: captionNonSpace)
           case .formula:
@@ -3567,44 +3601,18 @@ public enum DiffEngine {
             for name in token.style { DiffEngine.appendLengthPrefixed(name, to: &bytes) }
             DiffEngine.appendLengthPrefixed(token.text, to: &bytes)
           case .text:
-            let analyzed = analyzeTextToken(token.text, foldLookalikes: foldLookalikes)
-            if analyzed.nonSpace.isEmpty {
-              if token.style.isEmpty {
-                // An unstyled space between styled runs breaks styling continuity
-                // (for example, un-underlined whitespace between underlined words).
-                if analyzed.hasLeadingSpace, let curStyle = activeTextStyle, !curStyle.isEmpty {
-                  flushTextRun()
-                }
-              } else if analyzed.hasLeadingSpace {
-                if let curStyle = activeTextStyle, Self.sameStyle(curStyle, token.style),
-                  !activeTextNonSpace.isEmpty
-                {
-                  activeTrailingSpace = true
-                  crossedLineBreak = false
-                } else {
-                  flushTextRun()
-                  activeTextStyle = token.style
-                  activeLeadingSpace = true
-                }
+            guard !token.text.utf8.isEmpty else { continue }
+            if let curStyle = activeTextStyle, Self.sameStyle(curStyle, token.style) {
+              if pendingLineBreak {
+                activeRawText.append(0x0A)
+                pendingLineBreak = false
               }
-            } else if let curStyle = activeTextStyle, Self.sameStyle(curStyle, token.style) {
-              if activeTextNonSpace.isEmpty {
-                activeLeadingSpace = activeLeadingSpace || analyzed.hasLeadingSpace
-              } else if activeTrailingSpace || analyzed.hasLeadingSpace || crossedLineBreak {
-                activeInternalSpace = true
-              }
-              activeTextNonSpace.append(contentsOf: analyzed.nonSpace)
-              activeTrailingSpace = analyzed.hasTrailingSpace
-              activeInternalSpace = activeInternalSpace || analyzed.hasInternalSpace
-              crossedLineBreak = false
+              activeRawText.append(contentsOf: token.text.utf8)
             } else {
               flushTextRun()
               activeTextStyle = token.style
-              activeTextNonSpace = analyzed.nonSpace
-              activeLeadingSpace = analyzed.hasLeadingSpace
-              activeTrailingSpace = analyzed.hasTrailingSpace
-              activeInternalSpace = analyzed.hasInternalSpace
-              crossedLineBreak = false
+              activeRawText.append(contentsOf: token.text.utf8)
+              pendingLineBreak = false
             }
           }
         }
@@ -3785,6 +3793,281 @@ public enum DiffEngine {
       if right.next() != scalar { return false }
     }
     return right.next() == nil
+  }
+
+  private static func isXMLNameChar(_ scalar: UInt32) -> Bool {
+    switch scalar {
+    case 0x2D, 0x2E, 0x30...0x39, 0xB7, 0x300...0x36F, 0x203F...0x2040:
+      return true
+    default:
+      return isNameStart(scalar)
+    }
+  }
+
+  private static func isXMLSpace(_ byte: UInt8) -> Bool {
+    byte == 0x20 || byte == 0x09 || byte == 0x0A || byte == 0x0D
+  }
+
+  private static func scanXMLName(in bytes: [UInt8], from start: Int, limit: Int) -> Int? {
+    guard start < limit, let first = decodeUTF8Scalar(bytes, at: start), first.next <= limit,
+      isNameStart(first.scalar)
+    else { return nil }
+    var i = first.next
+    while i < limit, let next = decodeUTF8Scalar(bytes, at: i), next.next <= limit,
+      isXMLNameChar(next.scalar)
+    {
+      i = next.next
+    }
+    return i
+  }
+
+  private struct ParsedXMLAttribute {
+    let name: Range<Int>
+    let quote: UInt8
+    let value: Range<Int>
+  }
+
+  private struct ParsedXMLStartTag {
+    let selfClosing: Bool
+    let name: Range<Int>
+    let attributes: [ParsedXMLAttribute]
+  }
+
+  private static func parseXMLEndTagName(in bytes: [UInt8], from start: Int, to end: Int) -> Range<Int>? {
+    guard end - start >= 4, bytes[start] == 0x3C, bytes[start + 1] == 0x2F,
+      bytes[end - 1] == 0x3E
+    else { return nil }
+    let bodyEnd = end - 1
+    guard let nameEnd = scanXMLName(in: bytes, from: start + 2, limit: bodyEnd) else { return nil }
+    var i = nameEnd
+    while i < bodyEnd {
+      guard isXMLSpace(bytes[i]) else { return nil }
+      i += 1
+    }
+    return (start + 2)..<nameEnd
+  }
+
+  private static func parseXMLStartTag(in bytes: [UInt8], from start: Int, to end: Int) -> ParsedXMLStartTag? {
+    guard end - start >= 3, bytes[start] == 0x3C, bytes[end - 1] == 0x3E else { return nil }
+    let second = bytes[start + 1]
+    if second == 0x21 || second == 0x3F || second == 0x2F { return nil }
+    let selfClosing = bytes[end - 2] == 0x2F
+    let bodyEnd = selfClosing ? end - 2 : end - 1
+    guard let nameEnd = scanXMLName(in: bytes, from: start + 1, limit: bodyEnd) else { return nil }
+    let nameRange = (start + 1)..<nameEnd
+    var attributes: [ParsedXMLAttribute] = []
+    var i = nameEnd
+    while i < bodyEnd {
+      let wsStart = i
+      while i < bodyEnd && isXMLSpace(bytes[i]) { i += 1 }
+      if i == bodyEnd { break }
+      // XML 1.0 requires whitespace between element name and attributes, and between attributes.
+      guard i > wsStart else { return nil }
+      guard let attrNameEnd = scanXMLName(in: bytes, from: i, limit: bodyEnd) else { return nil }
+      let attrName = i..<attrNameEnd
+      i = attrNameEnd
+      while i < bodyEnd && isXMLSpace(bytes[i]) { i += 1 }
+      guard i < bodyEnd && bytes[i] == 0x3D else { return nil }  // '='
+      i += 1
+      while i < bodyEnd && isXMLSpace(bytes[i]) { i += 1 }
+      guard i < bodyEnd && (bytes[i] == 0x22 || bytes[i] == 0x27) else { return nil }
+      let quote = bytes[i]
+      i += 1
+      let valStart = i
+      while i < bodyEnd && bytes[i] != quote { i += 1 }
+      guard i < bodyEnd && bytes[i] == quote else { return nil }
+      let valEnd = i
+      i += 1
+      attributes.append(ParsedXMLAttribute(name: attrName, quote: quote, value: valStart..<valEnd))
+    }
+    return ParsedXMLStartTag(selfClosing: selfClosing, name: nameRange, attributes: attributes)
+  }
+
+  private static func xmlAtomicTokensSpacingEqual(
+    _ a: [UInt8], _ aStart: Int, _ aEnd: Int,
+    _ b: [UInt8], _ bStart: Int, _ bEnd: Int
+  ) -> Bool {
+    if a[aStart..<aEnd].elementsEqual(b[bStart..<bEnd]) { return true }
+    if let endA = parseXMLEndTagName(in: a, from: aStart, to: aEnd),
+      let endB = parseXMLEndTagName(in: b, from: bStart, to: bEnd)
+    {
+      return a[endA].elementsEqual(b[endB])
+    }
+    if let tagA = parseXMLStartTag(in: a, from: aStart, to: aEnd),
+      let tagB = parseXMLStartTag(in: b, from: bStart, to: bEnd)
+    {
+      guard tagA.selfClosing == tagB.selfClosing,
+        a[tagA.name].elementsEqual(b[tagB.name]),
+        tagA.attributes.count == tagB.attributes.count
+      else { return false }
+      var idx = 0
+      while idx < tagA.attributes.count {
+        let attrA = tagA.attributes[idx]
+        let attrB = tagB.attributes[idx]
+        guard attrA.quote == attrB.quote,
+          a[attrA.name].elementsEqual(b[attrB.name]),
+          a[attrA.value].elementsEqual(b[attrB.value])
+        else { return false }
+        idx += 1
+      }
+      return true
+    }
+    // Comments, CDATA, declarations, PIs, and entity references require exact byte equality.
+    return false
+  }
+
+  private static func isWhitespaceOnlySpan(_ bytes: [UInt8], from start: Int, to end: Int) -> Bool {
+    var allASCIIWS = true
+    var i = start
+    while i < end {
+      let b = bytes[i]
+      if b != 0x20 && b != 0x09 && b != 0x0A && b != 0x0D {
+        allASCIIWS = false
+        break
+      }
+      i += 1
+    }
+    if allASCIIWS { return true }
+    var iter = NonSpaceIterator(String(decoding: bytes[start..<end], as: UTF8.self))
+    return iter.next() == nil
+  }
+
+  /// Markup-aware spacing equality: requires identical XML token structure,
+  /// element names, attribute names, attribute values, and opaque markup tokens,
+  /// allowing only whitespace differences in text spans or XML tag syntax.
+  static func markupSpacingEqual(_ a: String, _ b: String) -> Bool {
+    guard withoutSpacesEqual(a, b) else { return false }
+    let bytesA = Array(a.utf8)
+    let bytesB = Array(b.utf8)
+    var spansA: [(start: Int, end: Int, atomic: Bool)] = []
+    var spansB: [(start: Int, end: Int, atomic: Bool)] = []
+    scanMarkup(in: bytesA, tags: true) { start, end, atomic in
+      if atomic || !isWhitespaceOnlySpan(bytesA, from: start, to: end) {
+        spansA.append((start, end, atomic))
+      }
+      return true
+    }
+    scanMarkup(in: bytesB, tags: true) { start, end, atomic in
+      if atomic || !isWhitespaceOnlySpan(bytesB, from: start, to: end) {
+        spansB.append((start, end, atomic))
+      }
+      return true
+    }
+    guard spansA.count == spansB.count else { return false }
+    var idx = 0
+    while idx < spansA.count {
+      let sA = spansA[idx]
+      let sB = spansB[idx]
+      guard sA.atomic == sB.atomic else { return false }
+      if sA.atomic {
+        guard xmlAtomicTokensSpacingEqual(bytesA, sA.start, sA.end, bytesB, sB.start, sB.end)
+        else { return false }
+      } else {
+        let textA = String(decoding: bytesA[sA.start..<sA.end], as: UTF8.self)
+        let textB = String(decoding: bytesB[sB.start..<sB.end], as: UTF8.self)
+        guard withoutSpacesEqual(textA, textB) else { return false }
+      }
+      idx += 1
+    }
+    return true
+  }
+
+  private static func skeletonEqual(_ a: String, _ b: String) -> Bool {
+    if same(a, b) { return true }
+    var left = SkeletonIterator(a)
+    var right = SkeletonIterator(b)
+    while let scalar = left.next() {
+      if right.next() != scalar { return false }
+    }
+    return right.next() == nil
+  }
+
+  private static func skeletonHashAndCount(_ text: String) -> (hash: UInt64, count: Int) {
+    var h: UInt64 = 0xcbf2_9ce4_8422_2325
+    let prime: UInt64 = 0x0000_0100_0000_01B3
+    var count = 0
+    var iterator = SkeletonIterator(text)
+    while let scalar = iterator.next() {
+      h = (h ^ UInt64(scalar & 0xFF)) &* prime
+      h = (h ^ UInt64((scalar >> 8) & 0xFF)) &* prime
+      h = (h ^ UInt64((scalar >> 16) & 0xFF)) &* prime
+      h = (h ^ UInt64((scalar >> 24) & 0xFF)) &* prime
+      count += 1
+    }
+    return (h, count)
+  }
+
+  /// Assigns exact canonical-skeleton equivalence class IDs across `removed` and `added`
+  /// (with `-1` for empty lines) using hash grouping plus exact verification against
+  /// bucket representatives. Pure integer sorting avoids `String` hashing/equality (WASM-safe).
+  private static func canonicalSkeletonIDs(
+    _ removed: [String], _ added: [String]
+  ) -> (old: [Int], new: [Int]) {
+    var oldIDs = [Int](repeating: -1, count: removed.count)
+    var newIDs = [Int](repeating: -1, count: added.count)
+    var entries: [(hash: UInt64, count: Int, combinedIndex: Int)] = []
+    entries.reserveCapacity(removed.count + added.count)
+    for (i, line) in removed.enumerated() where !line.utf8.isEmpty {
+      let hc = skeletonHashAndCount(line)
+      entries.append((hc.hash, hc.count, i))
+    }
+    for (j, line) in added.enumerated() where !line.utf8.isEmpty {
+      let hc = skeletonHashAndCount(line)
+      entries.append((hc.hash, hc.count, removed.count + j))
+    }
+    entries.sort { lhs, rhs in
+      if lhs.hash != rhs.hash { return lhs.hash < rhs.hash }
+      return lhs.count < rhs.count
+    }
+
+    func lineAt(_ combinedIndex: Int) -> String {
+      combinedIndex < removed.count ? removed[combinedIndex] : added[combinedIndex - removed.count]
+    }
+    func setID(_ combinedIndex: Int, _ id: Int) {
+      if combinedIndex < removed.count {
+        oldIDs[combinedIndex] = id
+      } else {
+        newIDs[combinedIndex - removed.count] = id
+      }
+    }
+
+    var nextID = 0
+    var groupStart = 0
+    while groupStart < entries.count {
+      let h = entries[groupStart].hash
+      let c = entries[groupStart].count
+      var groupEnd = groupStart + 1
+      while groupEnd < entries.count && entries[groupEnd].hash == h && entries[groupEnd].count == c {
+        groupEnd += 1
+      }
+      if groupEnd - groupStart == 1 {
+        setID(entries[groupStart].combinedIndex, nextID)
+        nextID += 1
+      } else {
+        var reps: [(repIndex: Int, id: Int)] = []
+        var k = groupStart
+        while k < groupEnd {
+          let idx = entries[k].combinedIndex
+          let text = lineAt(idx)
+          var assigned = -1
+          for rep in reps {
+            if skeletonEqual(text, lineAt(rep.repIndex)) {
+              assigned = rep.id
+              break
+            }
+          }
+          if assigned < 0 {
+            assigned = nextID
+            nextID += 1
+            reps.append((idx, assigned))
+          }
+          setID(idx, assigned)
+          k += 1
+        }
+      }
+      groupStart = groupEnd
+    }
+    return (oldIDs, newIDs)
   }
 
   private static func withoutSpacesBytes(_ bytes: [UInt8]) -> [UInt8] {
