@@ -171,4 +171,73 @@ struct DiffUnicodeAndSpacingTests {
     equivalent.append("x")
     #expect(!DiffEngine.looksAlike(text, equivalent))
   }
+
+  @Test func multiScriptUnicodePunctuationTokenizesIndependentlyWithExactReconstruction() {
+    let cases: [(input: String, expected: [String])] = [
+      ("甲\u{FF0C}乙", ["甲", "\u{FF0C}", "乙"]),
+      ("甲\u{FF01}乙\u{FF1F}", ["甲", "\u{FF01}", "乙", "\u{FF1F}"]),
+      ("س\u{060C}ص", ["س", "\u{060C}", "ص"]),
+      ("س\u{061B}ص\u{061F}", ["س", "\u{061B}", "ص", "\u{061F}"]),
+      ("א\u{05BE}ב", ["א", "\u{05BE}", "ב"]),
+      ("\u{FF08}甲\u{FF0C}乙\u{FF09}", ["\u{FF08}", "甲", "\u{FF0C}", "乙", "\u{FF09}"]),
+      // Combining marks attached to multi-script punctuation stay within one grapheme cluster.
+      ("س\u{060C}\u{0301}ص", ["س", "\u{060C}\u{0301}", "ص"]),
+      ("甲\u{FF01}\u{0301}乙", ["甲", "\u{FF01}\u{0301}", "乙"]),
+      // Deliberate ASCII underscore remains part of word tokens.
+      ("foo_bar\u{FF0C}baz_qux", ["foo_bar", "\u{FF0C}", "baz_qux"]),
+    ]
+
+    for sample in cases {
+      let bytes = Array(sample.input.utf8)
+      let tokens = DiffEngine.tokens(sample.input)
+      #expect(tokens.map { Array($0.utf8) } == sample.expected.map { Array($0.utf8) })
+      #expect(tokens.flatMap { Array($0.utf8) } == bytes)
+      #expect(DiffEngine.tokenizeBytes(bytes).map { Array($0.utf8) } == sample.expected.map { Array($0.utf8) })
+
+      var slices: [DiffEngine.TokenSlice] = []
+      let ok = DiffEngine.tokenizeSlices(
+        in: bytes, from: 0, to: bytes.count, maxTokens: sample.expected.count, into: &slices)
+      #expect(ok)
+      #expect(slices.map { Array(bytes[$0.start..<$0.end]) } == sample.expected.map { Array($0.utf8) })
+    }
+
+    // Localized changes do not merge adjacent words across multi-script punctuation.
+    let cjk = DiffEngine.refine(old: "甲\u{FF0C}乙", new: "甲\u{FF0C}丙")
+    #expect(cjk.old == [.unchanged("甲\u{FF0C}"), .changed("乙")])
+    #expect(cjk.new == [.unchanged("甲\u{FF0C}"), .changed("丙")])
+
+    let arabic = DiffEngine.refine(old: "س\u{060C}ص", new: "س\u{060C}ض")
+    #expect(arabic.old == [.unchanged("س\u{060C}"), .changed("ص")])
+    #expect(arabic.new == [.unchanged("س\u{060C}"), .changed("ض")])
+
+    let hebrew = DiffEngine.refine(old: "א\u{05BE}ב", new: "א\u{05BE}ג")
+    #expect(hebrew.old == [.unchanged("א\u{05BE}"), .changed("ב")])
+    #expect(hebrew.new == [.unchanged("א\u{05BE}"), .changed("ג")])
+
+    let punctSwap = DiffEngine.refine(old: "甲\u{FF01}乙", new: "甲\u{FF1F}乙")
+    #expect(punctSwap.old == [.unchanged("甲"), .changed("\u{FF01}"), .unchanged("乙")])
+    #expect(punctSwap.new == [.unchanged("甲"), .changed("\u{FF1F}"), .unchanged("乙")])
+
+    // Underscore remains a word character so identifier edits stay whole.
+    let underscore = DiffEngine.refine(old: "foo_bar", new: "foo_baz")
+    #expect(underscore.old == [.changed("foo_bar")])
+    #expect(underscore.new == [.changed("foo_baz")])
+
+    // Pinned Unicode 16.0.0 punctuation table lookup checks.
+    for scalar: UInt32 in [0x060C, 0x05BE, 0xFF0C, 0xFF01, 0xFF1F] {
+      #expect(UnicodeTables.isPunctuation(scalar))
+      if case .punctuation = DiffEngine.CharacterClass(scalar) {} else {
+        Issue.record("Expected punctuation class for U+\(String(scalar, radix: 16))")
+      }
+    }
+    if case .word = DiffEngine.CharacterClass(0x005F) {} else {
+      Issue.record("Expected ASCII underscore to remain .word")
+    }
+    for letter: UInt32 in [0x7532, 0x0633, 0x05D0] {
+      #expect(!UnicodeTables.isPunctuation(letter))
+      if case .word = DiffEngine.CharacterClass(letter) {} else {
+        Issue.record("Expected word class for U+\(String(letter, radix: 16))")
+      }
+    }
+  }
 }

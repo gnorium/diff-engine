@@ -3,8 +3,9 @@ import Testing
 @testable import DiffEngine
 
 /// Regression tests for diff algorithm selection, reflow boundaries, checked work budget, and atomic formulas:
-/// - Ordinary line and token comparisons run budgeted Myers first and
-///   fall back to bounded histogram only after exhausting the Myers budget.
+/// - Ordinary line and token comparisons compute exact minimal shortest edit
+///   scripts via run-length LCS and iterative Myers / Hirschberg divide-and-conquer,
+///   while `histogramEdits` remains separately available.
 /// - Rendered reflow signatures flush at every block boundary and role
 ///   transition, encoding `(blockBoundaryIndex, opensBlock, role)`.
 /// - Histogram work-budget span and scaling run in checked `Int64`,

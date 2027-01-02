@@ -149,6 +149,138 @@ struct DiffEditIntegrityTests {
     #expect(valid(DiffEngine.edits(old: short, new: long), short, long, keeps: short.count))
   }
 
+  private func scriptCountsAndDestination(
+    _ script: [DiffEngine.Edit], old: [[UInt8]], new: [[UInt8]]
+  ) -> (keeps: Int, changes: Int, destination: [[UInt8]]) {
+    var keeps = 0
+    var changes = 0
+    var destination: [[UInt8]] = []
+    destination.reserveCapacity(new.count)
+    for step in script {
+      switch step {
+      case .keep(let o, _):
+        keeps += 1
+        destination.append(old[o])
+      case .delete:
+        changes += 1
+      case .insert(let n):
+        changes += 1
+        destination.append(new[n])
+      }
+    }
+    return (keeps, changes, destination)
+  }
+
+  @Test func largeRepetitiveOrderReversedInputsStayMinimalAndSymmetric() {
+    let a: [UInt8] = [0x41]
+    let b: [UInt8] = [0x42]
+    let c: [UInt8] = [0x43]
+
+    let x = Array(repeating: a, count: 6_000) + Array(repeating: b, count: 6_000)
+    let y = Array(repeating: b, count: 6_000) + [a]
+
+    let forward = DiffEngine.edits(old: x, new: y)
+    #expect(valid(forward, x, y, keeps: 6_000))
+    let forwardStats = scriptCountsAndDestination(forward, old: x, new: y)
+    #expect(forwardStats.keeps == 6_000)
+    #expect(forwardStats.changes == 6_001)
+    #expect(forwardStats.destination == y)
+
+    let reverse = DiffEngine.edits(old: y, new: x)
+    #expect(valid(reverse, y, x, keeps: 6_000))
+    let reverseStats = scriptCountsAndDestination(reverse, old: y, new: x)
+    #expect(reverseStats.keeps == 6_000)
+    #expect(reverseStats.changes == 6_001)
+    #expect(reverseStats.destination == x)
+
+    // Multi-block repeated runs where neither side is a subsequence of the other.
+    let multiOld =
+      Array(repeating: a, count: 2_000)
+      + Array(repeating: b, count: 2_000)
+      + Array(repeating: c, count: 2_000)
+    let multiNew = Array(repeating: b, count: 2_000) + [c, a]
+    let multiFwd = DiffEngine.edits(old: multiOld, new: multiNew)
+    let multiRev = DiffEngine.edits(old: multiNew, new: multiOld)
+    #expect(valid(multiFwd, multiOld, multiNew, keeps: 2_001))
+    #expect(valid(multiRev, multiNew, multiOld, keeps: 2_001))
+    #expect(scriptCountsAndDestination(multiFwd, old: multiOld, new: multiNew).changes == 4_000)
+    #expect(scriptCountsAndDestination(multiRev, old: multiNew, new: multiOld).changes == 4_000)
+  }
+
+  @Test func splitRunsAcrossInterveningMismatchesMatchExactLCS() {
+    // Classic split-run case: matching `a` across intervening `b`/`c` beats keeping whole runs.
+    let a: [UInt8] = [0x41]
+    let b: [UInt8] = [0x42]
+    let c: [UInt8] = [0x43]
+    let d: [UInt8] = [0x44]
+    let scaledOld =
+      Array(repeating: a, count: 80) + Array(repeating: b, count: 20)
+      + Array(repeating: a, count: 80) + Array(repeating: c, count: 20)
+      + Array(repeating: d, count: 20)
+    let scaledNew =
+      Array(repeating: d, count: 20) + Array(repeating: a, count: 40)
+      + Array(repeating: c, count: 20) + Array(repeating: a, count: 100)
+      + Array(repeating: b, count: 20)
+    #expect(valid(DiffEngine.edits(old: scaledOld, new: scaledNew), scaledOld, scaledNew, keeps: 140))
+    #expect(valid(DiffEngine.edits(old: scaledNew, new: scaledOld), scaledNew, scaledOld, keeps: 140))
+
+    // Exhaustive verification of exact RLE DP against independent DP LCS on all 3-symbol sequences up to length 4.
+    var seqs: [[Int]] = [[]]
+    var level: [[Int]] = [[]]
+    for _ in 0..<4 {
+      level = level.flatMap { prefix in [0, 1, 2].map { prefix + [$0] } }
+      seqs.append(contentsOf: level)
+    }
+    for lhs in seqs {
+      for rhs in seqs {
+        var removed = [Bool](repeating: false, count: lhs.count)
+        var inserted = [Bool](repeating: false, count: rhs.count)
+        let ok = DiffEngine.rleExactDiff(
+          lhs, 0, lhs.count, rhs, 0, rhs.count, idCount: 3,
+          removed: &removed, inserted: &inserted, requireCompression: false)
+        #expect(ok)
+        let keptL = lhs.indices.compactMap { removed[$0] ? nil : lhs[$0] }
+        let keptR = rhs.indices.compactMap { inserted[$0] ? nil : rhs[$0] }
+        #expect(keptL == keptR)
+        let expected = longestCommonSubsequence(lhs.map { [UInt8($0)] }, rhs.map { [UInt8($0)] })
+        #expect(keptL.count == expected)
+      }
+    }
+  }
+
+  @Test func nonRunCompressibleLargeAsymmetricInputsStayMinimalAndSymmetric() {
+    let a: [UInt8] = [0x41]
+    let b: [UInt8] = [0x42]
+    let c: [UInt8] = [0x43]
+    let d: [UInt8] = [0x44]
+
+    // Alternating non-run-compressible blocks reversed across both directions.
+    let oldAlt =
+      Array(repeating: [a, b], count: 1_500).flatMap { $0 }
+      + Array(repeating: [c, d], count: 1_500).flatMap { $0 }
+    let newAlt = Array(repeating: [c, d], count: 1_500).flatMap { $0 } + [a, b]
+    let altFwd = DiffEngine.edits(old: oldAlt, new: newAlt)
+    let altRev = DiffEngine.edits(old: newAlt, new: oldAlt)
+    #expect(valid(altFwd, oldAlt, newAlt, keeps: 3_000))
+    #expect(valid(altRev, newAlt, oldAlt, keeps: 3_000))
+    let altFwdStats = scriptCountsAndDestination(altFwd, old: oldAlt, new: newAlt)
+    let altRevStats = scriptCountsAndDestination(altRev, old: newAlt, new: oldAlt)
+    #expect(altFwdStats.changes == 3_002)
+    #expect(altRevStats.changes == 3_002)
+    #expect(altFwdStats.destination == newAlt)
+    #expect(altRevStats.destination == oldAlt)
+
+    // Asymmetric tall/thin non-subsequence exercising exact linear-space Hirschberg switchover in both orientations.
+    let tall = Array(repeating: [a, b], count: 2_000).flatMap { $0 } + [c]
+    let thin = [c, c, b, a, b, a, b, a]
+    let tallToThin = DiffEngine.edits(old: tall, new: thin)
+    let thinToTall = DiffEngine.edits(old: thin, new: tall)
+    #expect(valid(tallToThin, tall, thin, keeps: 6))
+    #expect(valid(thinToTall, thin, tall, keeps: 6))
+    #expect(scriptCountsAndDestination(tallToThin, old: tall, new: thin).changes == 3_997)
+    #expect(scriptCountsAndDestination(thinToTall, old: thin, new: tall).changes == 3_997)
+  }
+
   @Test func longRepetitiveMatchesAroundRareAnchorsStayInOrder() {
     let repeated = Array(repeating: [UInt8(0)], count: 8_000)
     let anchor = [UInt8(1)]

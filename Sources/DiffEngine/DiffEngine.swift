@@ -36,9 +36,9 @@ public enum DiffEngine {
   }
 
   /// The shortest edit script between two sequences of byte strings.
-  /// Computes an exact minimal edit script via iterative linear-space Myers
-  /// divide-and-conquer (falling back to bounded histogram partitioning only
-  /// if a pathological input exceeds the Myers step budget).
+  /// Computes an exact minimal edit script with symmetric edit distance in
+  /// linear space via exact run-length LCS (when run-compressible) and
+  /// iterative Myers / Hirschberg divide-and-conquer.
   public static func edits(old: [[UInt8]], new: [[UInt8]]) -> [Edit] {
     computeEdits(old: old, new: new, useHistogram: false, bytes: { $0 })
   }
@@ -91,10 +91,9 @@ public enum DiffEngine {
     return true
   }
 
-  /// Budgeted Myers edit script over source-backed `TokenSlice` descriptors
+  /// Exact shortest edit script over source-backed `TokenSlice` descriptors
   /// referencing `oldBytes` and `newBytes` directly (zero per-token `[UInt8]`
-  /// allocation during interning), falling back to bounded histogram only if
-  /// the Myers work budget is exhausted.
+  /// allocation during interning).
   private static func editsSlices(
     oldBytes: [UInt8],
     oldSlices: [TokenSlice],
@@ -258,6 +257,14 @@ public enum DiffEngine {
           for pos in filteredNewPos { inserted[pos] = true }
         } else if filteredNewIDs.isEmpty {
           for pos in filteredOldPos { removed[pos] = true }
+        } else if oldMidCount + newMidCount <= 512 {
+          // Preserve true token adjacency on line-sized inputs so Myers never
+          // trims separators across unrelated deleted/inserted words.
+          for i in 0..<oldMidCount { removed[i] = false }
+          for j in 0..<newMidCount { inserted[j] = false }
+          myersDiff(
+            oldIDs, newIDs, idCount: idCount,
+            removed: &removed, inserted: &inserted)
         } else {
           var filteredRemoved = [Bool](repeating: false, count: filteredOldIDs.count)
           var filteredInserted = [Bool](repeating: false, count: filteredNewIDs.count)
@@ -450,17 +457,70 @@ public enum DiffEngine {
     case breakKind
   }
 
+  private static func hasPairedChange(_ script: [Edit]) -> Bool {
+    var sawDelete = false
+    var sawInsert = false
+    for edit in script {
+      switch edit {
+      case .keep:
+        sawDelete = false
+        sawInsert = false
+      case .delete:
+        if sawInsert { sawInsert = false }
+        sawDelete = true
+      case .insert:
+        if sawDelete { return true }
+        sawInsert = true
+      }
+    }
+    return false
+  }
+
   /// Two source texts, line by line. `markup` for XML (TEI): within a
   /// line its tags are tokens whole, and a change that can slide is put
-  /// where it is balanced XML (`refine`).
+  /// where it is balanced XML (`refine`). XML lexical spans are identified
+  /// across each complete source before line comparison so multiline quoted
+  /// attributes, comments, and CDATA sections preserve state across lines.
   public static func lines(old: String, new: String, markup: Bool = false) -> [Line<String>] {
-    let a = splitLines(old)
-    let b = splitLines(new)
+    let oldBytes = Array(old.utf8)
+    let newBytes = Array(new.utf8)
+    let (a, oldRanges) = splitLinesWithRanges(oldBytes)
+    let (b, newRanges) = splitLinesWithRanges(newBytes)
+    let script = computeEdits(old: a, new: b, useHistogram: false, bytes: { $0.utf8 })
+    let oldLex: MarkupLexicon?
+    let newLex: MarkupLexicon?
+    if markup && hasPairedChange(script) {
+      oldLex = MarkupLexicon(oldBytes)
+      newLex = MarkupLexicon(newBytes)
+    } else {
+      oldLex = nil
+      newLex = nil
+    }
     return unified(
-      a, b, script: computeEdits(old: a, new: b, useHistogram: false, bytes: { $0.utf8 }),
-      text: { $0 }, pairText: { $0 }, markup: markup, canReflow: { _, _ in true }, refinePair: nil
-    ) { x, y in
-      if let n = note(x, y, markup: markup) { return [n] }
+      a, b, script: script,
+      text: { $0 }, pairText: { $0 }, markup: markup,
+      reflowSpacingEqual: { oldFirst, oldLast, newFirst, newLast, before, after in
+        guard withoutSpacesEqual(before, after) else { return false }
+        if !markup { return true }
+        guard let oldLex, let newLex else { return false }
+        let oldRange = oldRanges[oldFirst].lowerBound..<oldRanges[oldLast].upperBound
+        let newRange = newRanges[newFirst].lowerBound..<newRanges[newLast].upperBound
+        return MarkupLexicon.spacingEqual(oldLex, oldRange, newLex, newRange)
+      },
+      canReflow: { _, _ in true }, refinePair: nil
+    ) { oldIdx, newIdx in
+      let x = a[oldIdx]
+      let y = b[newIdx]
+      if markup {
+        if withoutSpacesEqual(x, y), let oldLex, let newLex,
+          MarkupLexicon.spacingEqual(oldLex, oldRanges[oldIdx], newLex, newRanges[newIdx])
+        {
+          return [.spacing]
+        }
+        if looksAlike(x, y) { return [.lookalike] }
+        return []
+      }
+      if let n = note(x, y, markup: false) { return [n] }
       return []
     }
   }
@@ -477,10 +537,13 @@ public enum DiffEngine {
         if line.hasFigure && line.text.utf8.isEmpty { return "\u{FFFC}" }
         return line.text
       },
+      reflowSpacingEqual: { _, _, _, _, before, after in withoutSpacesEqual(before, after) },
       canReflow: RenderedLine.canReflow,
       formulaRanges: RenderedLine.formulaRanges,
       refinePair: refineRendered
-    ) { x, y in
+    ) { oldIdx, newIdx in
+      let x = old[oldIdx]
+      let y = new[newIdx]
       var out: [Note] = []
       if x.hasFigure && y.hasFigure && x.figureGeometryKey != y.figureGeometryKey {
         out.append(.region)
@@ -558,24 +621,32 @@ public enum DiffEngine {
     notes: (C, C) -> [Note]
   ) -> [Line<C>] {
     let script = edits(old: keys.0, new: keys.1)
+    let spacingCheck: (Int, Int, Int, Int, String, String) -> Bool = { _, _, _, _, before, after in
+      markup ? markupSpacingEqual(before, after) : withoutSpacesEqual(before, after)
+    }
     if let pairText {
       return unified(
         a, b, script: script, text: text,
-        pairText: pairText, markup: markup, canReflow: canReflow, refinePair: nil, notes: notes)
+        pairText: pairText, markup: markup, reflowSpacingEqual: spacingCheck,
+        canReflow: canReflow, refinePair: nil
+      ) { i, j in notes(a[i], b[j]) }
     }
     return unified(
       a, b, script: script, text: text,
-      pairText: text, markup: markup, canReflow: canReflow, refinePair: nil, notes: notes)
+      pairText: text, markup: markup, reflowSpacingEqual: spacingCheck,
+      canReflow: canReflow, refinePair: nil
+    ) { i, j in notes(a[i], b[j]) }
   }
 
   private static func unified<C: Sendable>(
     _ a: [C], _ b: [C], script: [Edit], text: (C) -> String,
     pairText: (C) -> String,
     markup: Bool = false,
+    reflowSpacingEqual: (Int, Int, Int, Int, String, String) -> Bool,
     canReflow: ([C], [C]) -> Bool,
     formulaRanges: ([C]) -> [Range<Int>] = { _ in [] },
     refinePair: ((C, C) -> (old: [DiffSegment], new: [DiffSegment]))?,
-    notes: (C, C) -> [Note]
+    notes: (Int, Int) -> [Note]
   ) -> [Line<C>] {
     var out: [Line<C>] = []
     var removed: [Int] = []
@@ -608,7 +679,7 @@ public enum DiffEngine {
       var oldSegments = removed.map { [DiffSegment.changed(text(a[$0]))] }
       var newSegments = added.map { [DiffSegment.changed(text(b[$0]))] }
       for (k, l) in pairs(removed.map { pairText(a[$0]) }, added.map { pairText(b[$0]) }, markup: markup) {
-        let n = notes(a[removed[k]], b[added[l]])
+        let n = notes(removed[k], added[l])
         oldNotes[k] = n
         newNotes[l] = n
         let pair: (old: [DiffSegment], new: [DiffSegment])
@@ -661,7 +732,10 @@ public enum DiffEngine {
       // The same text, changed only in how it is set (its style, a
       // figure's region, the kind of break): the pairs say how.
       guard !same(before, after) else { return nil }
-      guard markup ? markupSpacingEqual(before, after) : withoutSpacesEqual(before, after) else {
+      guard
+        reflowSpacingEqual(
+          removed[0], removed[removed.count - 1], added[0], added[added.count - 1], before, after)
+      else {
         return nil
       }
       let removedItems = removed.map { a[$0] }
@@ -1173,19 +1247,25 @@ public enum DiffEngine {
     return out
   }
 
+  private static func splitLinesWithRanges(_ bytes: [UInt8]) -> (lines: [String], ranges: [Range<Int>]) {
+    if bytes.isEmpty { return ([], []) }
+    var lines: [String] = []
+    var ranges: [Range<Int>] = []
+    var start = 0
+    for i in 0..<bytes.count where bytes[i] == 0x0A {
+      lines.append(String(decoding: bytes[start..<i], as: UTF8.self))
+      ranges.append(start..<i)
+      start = i + 1
+    }
+    lines.append(String(decoding: bytes[start..<bytes.count], as: UTF8.self))
+    ranges.append(start..<bytes.count)
+    return (lines, ranges)
+  }
+
   static func splitLines(_ text: String) -> [String] {
     // No text is no lines, not one empty line: a page that had no markup
     // diffs as all added, never with a removed blank first (user, 2026-10-10).
-    let bytes = Array(text.utf8)
-    if bytes.isEmpty { return [] }
-    var out: [String] = []
-    var start = 0
-    for i in 0..<bytes.count where bytes[i] == 0x0A {
-      out.append(String(decoding: bytes[start..<i], as: UTF8.self))
-      start = i + 1
-    }
-    out.append(String(decoding: bytes[start..<bytes.count], as: UTF8.self))
-    return out
+    splitLinesWithRanges(Array(text.utf8)).lines
   }
 
   // MARK: - Within a line
@@ -1452,9 +1532,11 @@ public enum DiffEngine {
 
     // Markup: each edit put where it is balanced before the cleanup weighs
     // the equalities between edits, and again after it folds some in.
+    // Plain text: slide standalone edits past leading separator tokens that
+    // match the following equality so punctuation stays with its clause.
     return markup
       ? balancedSlides(cleanupSemantic(merged(refineTagPairs(balancedSlides(merged(diffs))))))
-      : cleanupSemantic(merged(diffs))
+      : cleanupSemantic(slideSeparatorBoundaries(merged(diffs)))
   }
 
   private struct RenderedUnit {
@@ -1728,6 +1810,58 @@ public enum DiffEngine {
     var count = 0
     for _ in text.unicodeScalars { count += 1 }
     return count
+  }
+
+  /// Lossless boundary shift for standalone plain-text edits between two
+  /// equalities: if an insertion or deletion starts with leading punctuation
+  /// and/or whitespace followed by a word, and that exact separator prefix
+  /// begins the following equality, shift the edit right across the separator
+  /// prefix so delimiters stay attached to the preceding unchanged phrase
+  /// (`", red, orange" + ins(", brown") + ", yellow"` ->
+  /// `", red, orange, " + ins("brown, ") + "yellow"`).
+  private static func slideSeparatorBoundaries(
+    _ input: [(Operation, String)]
+  ) -> [(Operation, String)] {
+    guard input.count >= 4 else { return input }
+    var diffs = input
+    var i = 1
+    while i + 1 < diffs.count {
+      let limit = diffs[diffs.count - 1].0 == .equal ? diffs.count - 2 : diffs.count - 1
+      guard i < limit else { break }
+      let op = diffs[i].0
+      if op != .equal && diffs[i - 1].0 == .equal && diffs[i + 1].0 == .equal {
+        let editBytes = Array(diffs[i].1.utf8)
+        let rightBytes = Array(diffs[i + 1].1.utf8)
+        var sepEnd = 0
+        while sepEnd < editBytes.count {
+          let next = nextGraphemeClusterEnd(in: editBytes, from: sepEnd)
+          if case .word = clusterClass(in: editBytes, from: sepEnd, to: next) {
+            break
+          }
+          sepEnd = next
+        }
+        if sepEnd > 0 && sepEnd < editBytes.count && sepEnd <= rightBytes.count
+          && sliceEquals(editBytes, 0, sepEnd, rightBytes, 0, sepEnd)
+        {
+          let sep = String(decoding: editBytes[0..<sepEnd], as: UTF8.self)
+          var newLeft = diffs[i - 1].1
+          newLeft.append(sep)
+          var newEdit = String(decoding: editBytes[sepEnd..<editBytes.count], as: UTF8.self)
+          newEdit.append(sep)
+          let newRight = String(decoding: rightBytes[sepEnd..<rightBytes.count], as: UTF8.self)
+          diffs[i - 1] = (.equal, newLeft)
+          diffs[i] = (op, newEdit)
+          if newRight.utf8.isEmpty {
+            diffs.remove(at: i + 1)
+            continue
+          } else {
+            diffs[i + 1] = (.equal, newRight)
+          }
+        }
+      }
+      i += 1
+    }
+    return diffs
   }
 
   /// diff-match-patch's `cleanupSemantic`, its first pass (Neil Fraser,
@@ -2065,6 +2199,19 @@ public enum DiffEngine {
     case .punctuation:
       return .punctuation
     case .word:
+      if isGraphemePrepend(first.scalar) {
+        var pos = first.next
+        while pos < end {
+          guard let decoded = decodeUTF8Scalar(bytes, at: pos) else { break }
+          if !isGraphemePrepend(decoded.scalar) {
+            if case .punctuation = CharacterClass(decoded.scalar) {
+              return .punctuation
+            }
+            break
+          }
+          pos = decoded.next
+        }
+      }
       return .word
     }
   }
@@ -2398,33 +2545,292 @@ public enum DiffEngine {
     return false
   }
 
-  /// Iterative linear-space Myers divide-and-conquer (Myers 1986, Section 4b)
-  /// over dense interned token IDs: computes a true shortest edit script in
-  /// O((N + M) * D) time and O(N + M) space with O(1) call-stack depth (WASM
-  /// safe). Falls back to bounded `histogramDiff` only if a pathological input
-  /// exceeds `myersWorkBudget`.
-  private static let myersWorkBudget = 8_000_000
-
-  /// A pure subsequence has a known minimum distance. Repeated values can
-  /// otherwise exhaust the frontier budget even when every shorter-side item
-  /// can be kept. Commit the greedy alignment only after proving containment.
+  /// A pure subsequence has a known minimum distance. Commit the greedy
+  /// alignment only after proving containment.
   private static func markExtras(
-    in longer: [Int], keeping shorter: [Int], changes: inout [Bool]
+    in longer: [Int], longerStart: Int, longerEnd: Int,
+    keeping shorter: [Int], shorterStart: Int, shorterEnd: Int,
+    changes: inout [Bool]
   ) -> Bool {
-    var j = 0
-    for value in longer where j < shorter.count && value == shorter[j] { j += 1 }
-    guard j == shorter.count else { return false }
-    j = 0
-    for i in longer.indices {
-      if j < shorter.count && longer[i] == shorter[j] {
+    var i = longerStart
+    var j = shorterStart
+    while i < longerEnd && j < shorterEnd {
+      if longer[i] == shorter[j] { j += 1 }
+      i += 1
+    }
+    guard j == shorterEnd else { return false }
+    i = longerStart
+    j = shorterStart
+    while i < longerEnd {
+      if j < shorterEnd && longer[i] == shorter[j] {
         j += 1
       } else {
         changes[i] = true
       }
+      i += 1
     }
     return true
   }
 
+  /// Exact run-length encoded LCS dynamic programming (Bunke-Csirik forced-
+  /// diagonal recurrence) over dense token IDs. Preserves exact shortest-edit
+  /// optimality—including when a run splits across intervening mismatches—while
+  /// solving highly repetitive sequences in O(R_A * R_B) space and time.
+  /// Returns `false` without mutating `removed`/`inserted` when the input is
+  /// not sufficiently run-compressible or exceeds compact table/work limits.
+  static func rleExactDiff(
+    _ oldIDs: [Int], _ aStart: Int, _ aEnd: Int,
+    _ newIDs: [Int], _ bStart: Int, _ bEnd: Int,
+    idCount: Int,
+    removed: inout [Bool],
+    inserted: inout [Bool],
+    requireCompression: Bool = true
+  ) -> Bool {
+    let n = aEnd - aStart
+    let m = bEnd - bStart
+    if n == 0 {
+      for j in bStart..<bEnd { inserted[j] = true }
+      return true
+    }
+    if m == 0 {
+      for i in aStart..<aEnd { removed[i] = true }
+      return true
+    }
+    if requireCompression && n + m < 32 { return false }
+
+    struct Run {
+      let id: Int
+      let start: Int
+      let count: Int
+    }
+
+    var runsA: [Run] = []
+    var i = aStart
+    while i < aEnd {
+      let sym = oldIDs[i]
+      let runStart = i
+      i += 1
+      while i < aEnd && oldIDs[i] == sym { i += 1 }
+      runsA.append(Run(id: sym, start: runStart, count: i - runStart))
+    }
+
+    var runsB: [Run] = []
+    var j = bStart
+    while j < bEnd {
+      let sym = newIDs[j]
+      let runStart = j
+      j += 1
+      while j < bEnd && newIDs[j] == sym { j += 1 }
+      runsB.append(Run(id: sym, start: runStart, count: j - runStart))
+    }
+
+    let rA = runsA.count
+    let rB = runsB.count
+    if requireCompression {
+      let (runSum, sumOv) = rA.addingReportingOverflow(rB)
+      let (doubled, mulOv) = runSum.multipliedReportingOverflow(by: 2)
+      if sumOv || mulOv || doubled > n + m { return false }
+    }
+    guard rA <= 2_048, rB <= 2_048 else { return false }
+    let (cells, cellOv) = Int64(rA).multipliedReportingOverflow(by: Int64(rB))
+    if cellOv || cells > 131_072 { return false }
+
+    var freqA = [Int](repeating: 0, count: idCount)
+    var freqB = [Int](repeating: 0, count: idCount)
+    for run in runsA { freqA[run.id] += 1 }
+    for run in runsB { freqB[run.id] += 1 }
+    var workBound: Int64 = 0
+    let maxRLEWork: Int64 = 2_000_000
+    for sym in 0..<idCount {
+      let fa = Int64(freqA[sym])
+      let fb = Int64(freqB[sym])
+      if fa > 0 && fb > 0 {
+        let (prod, ov1) = fa.multipliedReportingOverflow(by: fb)
+        let (steps, ov2) = prod.multipliedReportingOverflow(by: fa + fb)
+        let (sum, ov3) = workBound.addingReportingOverflow(steps)
+        if ov1 || ov2 || ov3 || sum > maxRLEWork { return false }
+        workBound = sum
+      }
+    }
+
+    var prevA = [Int](repeating: 0, count: rA + 1)
+    var last = [Int](repeating: 0, count: idCount)
+    for idx in 1...rA {
+      let sym = runsA[idx - 1].id
+      prevA[idx] = last[sym]
+      last[sym] = idx
+    }
+
+    var prevB = [Int](repeating: 0, count: rB + 1)
+    for idx in 0..<idCount { last[idx] = 0 }
+    for idx in 1...rB {
+      let sym = runsB[idx - 1].id
+      prevB[idx] = last[sym]
+      last[sym] = idx
+    }
+
+    let w = rB + 1
+    var dp = [Int](repeating: 0, count: (rA + 1) * w)
+    for ii in 1...rA {
+      let runA = runsA[ii - 1]
+      let rowOff = ii * w
+      let prevRowOff = (ii - 1) * w
+      for jj in 1...rB {
+        var best = dp[prevRowOff + jj]
+        let left = dp[rowOff + jj - 1]
+        if left > best { best = left }
+        let runB = runsB[jj - 1]
+        if runA.id == runB.id {
+          var p = ii
+          var q = jj
+          var sumA = runA.count
+          var sumB = runB.count
+          while true {
+            let kept = sumA < sumB ? sumA : sumB
+            let cand = dp[(p - 1) * w + (q - 1)] + kept
+            if cand > best { best = cand }
+            if sumA == sumB {
+              break
+            } else if sumA > sumB {
+              q = prevB[q]
+              if q == 0 { break }
+              sumB += runsB[q - 1].count
+            } else {
+              p = prevA[p]
+              if p == 0 { break }
+              sumA += runsA[p - 1].count
+            }
+          }
+        }
+        dp[rowOff + jj] = best
+      }
+    }
+
+    var ii = rA
+    var jj = rB
+    while ii > 0 && jj > 0 {
+      let cur = dp[ii * w + jj]
+      if cur == dp[(ii - 1) * w + jj] {
+        let run = runsA[ii - 1]
+        var idx = run.start
+        let limit = run.start + run.count
+        while idx < limit {
+          removed[idx] = true
+          idx += 1
+        }
+        ii -= 1
+      } else if cur == dp[ii * w + (jj - 1)] {
+        let run = runsB[jj - 1]
+        var idx = run.start
+        let limit = run.start + run.count
+        while idx < limit {
+          inserted[idx] = true
+          idx += 1
+        }
+        jj -= 1
+      } else {
+        let sym = runsA[ii - 1].id
+        var p = ii
+        var q = jj
+        var sumA = runsA[ii - 1].count
+        var sumB = runsB[jj - 1].count
+        while true {
+          let kept = sumA < sumB ? sumA : sumB
+          if dp[(p - 1) * w + (q - 1)] + kept == cur {
+            var remA = kept
+            var rIdx = p - 1
+            while rIdx < ii {
+              let run = runsA[rIdx]
+              if run.id != sym {
+                var idx = run.start
+                let limit = run.start + run.count
+                while idx < limit {
+                  removed[idx] = true
+                  idx += 1
+                }
+              } else {
+                let keepHere = run.count < remA ? run.count : remA
+                remA -= keepHere
+                var idx = run.start + keepHere
+                let limit = run.start + run.count
+                while idx < limit {
+                  removed[idx] = true
+                  idx += 1
+                }
+              }
+              rIdx += 1
+            }
+            var remB = kept
+            var sIdx = q - 1
+            while sIdx < jj {
+              let run = runsB[sIdx]
+              if run.id != sym {
+                var idx = run.start
+                let limit = run.start + run.count
+                while idx < limit {
+                  inserted[idx] = true
+                  idx += 1
+                }
+              } else {
+                let keepHere = run.count < remB ? run.count : remB
+                remB -= keepHere
+                var idx = run.start + keepHere
+                let limit = run.start + run.count
+                while idx < limit {
+                  inserted[idx] = true
+                  idx += 1
+                }
+              }
+              sIdx += 1
+            }
+            ii = p - 1
+            jj = q - 1
+            break
+          }
+          if sumA == sumB {
+            break
+          } else if sumA > sumB {
+            q = prevB[q]
+            if q == 0 { break }
+            sumB += runsB[q - 1].count
+          } else {
+            p = prevA[p]
+            if p == 0 { break }
+            sumA += runsA[p - 1].count
+          }
+        }
+      }
+    }
+    while ii > 0 {
+      let run = runsA[ii - 1]
+      var idx = run.start
+      let limit = run.start + run.count
+      while idx < limit {
+        removed[idx] = true
+        idx += 1
+      }
+      ii -= 1
+    }
+    while jj > 0 {
+      let run = runsB[jj - 1]
+      var idx = run.start
+      let limit = run.start + run.count
+      while idx < limit {
+        inserted[idx] = true
+        idx += 1
+      }
+      jj -= 1
+    }
+    return true
+  }
+
+  /// Exact iterative linear-space shortest edit script over dense interned
+  /// token IDs: trims common ends, solves pure subsequences in O(N + M), uses
+  /// exact run-length LCS for run-compressible inputs, and runs iterative
+  /// bidirectional Myers divide-and-conquer (Myers 1986, Section 4b) with
+  /// exact linear-space Hirschberg midpoint switchover whenever Myers's work
+  /// on a subproblem would exceed O(n * m). Always preserves minimal edit
+  /// distance, distance symmetry, O(N + M) memory, and O(1) call-stack depth.
   private static func myersDiff(
     _ oldIDs: [Int],
     _ newIDs: [Int],
@@ -2432,19 +2838,58 @@ public enum DiffEngine {
     removed: inout [Bool],
     inserted: inout [Bool]
   ) {
-    if oldIDs.count > newIDs.count, markExtras(in: oldIDs, keeping: newIDs, changes: &removed) {
+    var topA0 = 0
+    var topA1 = oldIDs.count
+    var topB0 = 0
+    var topB1 = newIDs.count
+    while topA0 < topA1 && topB0 < topB1 && oldIDs[topA0] == newIDs[topB0] {
+      topA0 += 1
+      topB0 += 1
+    }
+    while topA0 < topA1 && topB0 < topB1 && oldIDs[topA1 - 1] == newIDs[topB1 - 1] {
+      topA1 -= 1
+      topB1 -= 1
+    }
+    if topA0 >= topA1 {
+      for j in topB0..<topB1 { inserted[j] = true }
       return
     }
-    if newIDs.count > oldIDs.count, markExtras(in: newIDs, keeping: oldIDs, changes: &inserted) {
+    if topB0 >= topB1 {
+      for i in topA0..<topA1 { removed[i] = true }
       return
     }
-    let totalLen = oldIDs.count + newIDs.count
+
+    let topN = topA1 - topA0
+    let topM = topB1 - topB0
+    if topN > topM,
+      markExtras(
+        in: oldIDs, longerStart: topA0, longerEnd: topA1,
+        keeping: newIDs, shorterStart: topB0, shorterEnd: topB1, changes: &removed)
+    {
+      return
+    }
+    if topM > topN,
+      markExtras(
+        in: newIDs, longerStart: topB0, longerEnd: topB1,
+        keeping: oldIDs, shorterStart: topA0, shorterEnd: topA1, changes: &inserted)
+    {
+      return
+    }
+    if rleExactDiff(
+      oldIDs, topA0, topA1, newIDs, topB0, topB1,
+      idCount: idCount, removed: &removed, inserted: &inserted)
+    {
+      return
+    }
+
+    let totalLen = topN + topM
     let maxHalf = (totalLen + 1) / 2 + 2
     let offset = maxHalf
     var vf = [Int](repeating: -1, count: maxHalf * 2 + 2)
     var vb = [Int](repeating: 0, count: maxHalf * 2 + 2)
-    var stack: [(a0: Int, a1: Int, b0: Int, b1: Int)] = [(0, oldIDs.count, 0, newIDs.count)]
-    var budget = myersWorkBudget
+    var hFwd: [Int] = []
+    var hBwd: [Int] = []
+    var stack: [(a0: Int, a1: Int, b0: Int, b1: Int)] = [(topA0, topA1, topB0, topB1)]
 
     while let range = stack.popLast() {
       var aStart = range.a0
@@ -2474,24 +2919,30 @@ public enum DiffEngine {
       let odd = (delta & 1) != 0
       let maxD = (n + m + 1) / 2
       let invalidB = n + 1
+      let (nmProduct, nmOverflow) = Int64(n).multipliedReportingOverflow(by: Int64(m))
+      let (quadLimit, quadOverflow) = nmProduct.multipliedReportingOverflow(by: 4)
+      let myersStepLimit: Int64 =
+        (nmOverflow || quadOverflow) ? Int64.max : max(Int64(4_096), quadLimit)
+      var stepsUsed: Int64 = 0
+      var useHirschberg = false
 
       // Prefix and suffix are trimmed so `d = 0` cannot match at either corner.
       vf[offset] = 0
       vb[offset] = n
 
       var found = false
-      var budgetExhausted = false
       var midStartX = 0
       var midStartY = 0
       var midEndX = 0
       var midEndY = 0
 
       search: for d in 1...maxD {
-        budget -= (2 * d + 1)
-        if budget < 0 {
-          budgetExhausted = true
+        let (nextSteps, stepOv) = stepsUsed.addingReportingOverflow(Int64(d) * 4 + 2)
+        if stepOv || nextSteps > myersStepLimit {
+          useHirschberg = true
           break
         }
+        stepsUsed = nextSteps
 
         // Forward search on diagonals k in [-d, d] step 2.
         var k = -d
@@ -2519,14 +2970,12 @@ public enum DiffEngine {
           let snakeStartX = x
           let snakeStartY = y
           while x < n && y < m && oldIDs[aStart + x] == newIDs[bStart + y] {
-            if budget == 0 {
-              budgetExhausted = true
-              break search
-            }
-            budget -= 1
             x += 1
             y += 1
           }
+          let snakeSteps = Int64(x - snakeStartX)
+          let (afterSnake, snakeOv) = stepsUsed.addingReportingOverflow(snakeSteps)
+          stepsUsed = snakeOv ? Int64.max : afterSnake
           vf[offset + k] = x
           if odd {
             let c = delta - k
@@ -2541,6 +2990,10 @@ public enum DiffEngine {
                 break
               }
             }
+          }
+          if stepsUsed > myersStepLimit {
+            useHirschberg = true
+            break search
           }
           k += 2
         }
@@ -2573,14 +3026,12 @@ public enum DiffEngine {
           let snakeEndX = x
           let snakeEndY = y
           while x > 0 && y > 0 && oldIDs[aStart + x - 1] == newIDs[bStart + y - 1] {
-            if budget == 0 {
-              budgetExhausted = true
-              break search
-            }
-            budget -= 1
             x -= 1
             y -= 1
           }
+          let snakeSteps = Int64(snakeEndX - x)
+          let (afterSnake, snakeOv) = stepsUsed.addingReportingOverflow(snakeSteps)
+          stepsUsed = snakeOv ? Int64.max : afterSnake
           vb[offset + c] = x
           if !odd && fk >= -d && fk <= d {
             let fx = vf[offset + fk]
@@ -2593,15 +3044,169 @@ public enum DiffEngine {
               break
             }
           }
+          if stepsUsed > myersStepLimit {
+            useHirschberg = true
+            break search
+          }
           c += 2
         }
         if found { break }
       }
 
-      if budgetExhausted {
-        histogramDiff(
-          oldIDs, aStart, aEnd, newIDs, bStart, bEnd, idCount: idCount,
-          removed: &removed, inserted: &inserted)
+      if useHirschberg {
+        if n == 1 {
+          let target = oldIDs[aStart]
+          var matchJ = -1
+          for j in bStart..<bEnd where newIDs[j] == target {
+            matchJ = j
+            break
+          }
+          if matchJ < 0 {
+            removed[aStart] = true
+            for j in bStart..<bEnd { inserted[j] = true }
+          } else {
+            for j in bStart..<bEnd where j != matchJ { inserted[j] = true }
+          }
+          continue
+        }
+        if m == 1 {
+          let target = newIDs[bStart]
+          var matchI = -1
+          for i in aStart..<aEnd where oldIDs[i] == target {
+            matchI = i
+            break
+          }
+          if matchI < 0 {
+            inserted[bStart] = true
+            for i in aStart..<aEnd { removed[i] = true }
+          } else {
+            for i in aStart..<aEnd where i != matchI { removed[i] = true }
+          }
+          continue
+        }
+        let leftA0: Int
+        let leftA1: Int
+        let leftB0: Int
+        let leftB1: Int
+        let rightA0: Int
+        let rightA1: Int
+        let rightB0: Int
+        let rightB1: Int
+        // Split along the longer axis so the DP rows stay bounded by min(n, m) + 1.
+        if n >= m {
+          let mid = aStart + (n >> 1)
+          let cols = m + 1
+          if hFwd.count < cols {
+            hFwd = [Int](repeating: 0, count: cols)
+            hBwd = [Int](repeating: 0, count: cols)
+          }
+          for idx in 0..<cols { hFwd[idx] = 0 }
+          for i in aStart..<mid {
+            let ai = oldIDs[i]
+            var prevDiag = 0
+            for j in 0..<m {
+              let above = hFwd[j + 1]
+              if ai == newIDs[bStart + j] {
+                hFwd[j + 1] = prevDiag + 1
+              } else if above < hFwd[j] {
+                hFwd[j + 1] = hFwd[j]
+              }
+              prevDiag = above
+            }
+          }
+          for idx in 0..<cols { hBwd[idx] = 0 }
+          for i in stride(from: aEnd - 1, through: mid, by: -1) {
+            let ai = oldIDs[i]
+            var prevDiag = 0
+            for r in 0..<m {
+              let above = hBwd[r + 1]
+              if ai == newIDs[bEnd - 1 - r] {
+                hBwd[r + 1] = prevDiag + 1
+              } else if above < hBwd[r] {
+                hBwd[r + 1] = hBwd[r]
+              }
+              prevDiag = above
+            }
+          }
+          var bestJ = 0
+          var bestScore = -1
+          for j in 0...m {
+            let score = hFwd[j] + hBwd[m - j]
+            if score > bestScore {
+              bestScore = score
+              bestJ = j
+            }
+          }
+          leftA0 = aStart
+          leftA1 = mid
+          leftB0 = bStart
+          leftB1 = bStart + bestJ
+          rightA0 = mid
+          rightA1 = aEnd
+          rightB0 = bStart + bestJ
+          rightB1 = bEnd
+        } else {
+          let mid = bStart + (m >> 1)
+          let cols = n + 1
+          if hFwd.count < cols {
+            hFwd = [Int](repeating: 0, count: cols)
+            hBwd = [Int](repeating: 0, count: cols)
+          }
+          for idx in 0..<cols { hFwd[idx] = 0 }
+          for j in bStart..<mid {
+            let bj = newIDs[j]
+            var prevDiag = 0
+            for i in 0..<n {
+              let above = hFwd[i + 1]
+              if oldIDs[aStart + i] == bj {
+                hFwd[i + 1] = prevDiag + 1
+              } else if above < hFwd[i] {
+                hFwd[i + 1] = hFwd[i]
+              }
+              prevDiag = above
+            }
+          }
+          for idx in 0..<cols { hBwd[idx] = 0 }
+          for j in stride(from: bEnd - 1, through: mid, by: -1) {
+            let bj = newIDs[j]
+            var prevDiag = 0
+            for r in 0..<n {
+              let above = hBwd[r + 1]
+              if oldIDs[aEnd - 1 - r] == bj {
+                hBwd[r + 1] = prevDiag + 1
+              } else if above < hBwd[r] {
+                hBwd[r + 1] = hBwd[r]
+              }
+              prevDiag = above
+            }
+          }
+          var bestI = 0
+          var bestScore = -1
+          for i in 0...n {
+            let score = hFwd[i] + hBwd[n - i]
+            if score > bestScore {
+              bestScore = score
+              bestI = i
+            }
+          }
+          leftA0 = aStart
+          leftA1 = aStart + bestI
+          leftB0 = bStart
+          leftB1 = mid
+          rightA0 = aStart + bestI
+          rightA1 = aEnd
+          rightB0 = mid
+          rightB1 = bEnd
+        }
+        let leftSize = (leftA1 - leftA0) + (leftB1 - leftB0)
+        let rightSize = (rightA1 - rightA0) + (rightB1 - rightB0)
+        if leftSize >= rightSize {
+          if leftSize > 0 { stack.append((leftA0, leftA1, leftB0, leftB1)) }
+          if rightSize > 0 { stack.append((rightA0, rightA1, rightB0, rightB1)) }
+        } else {
+          if rightSize > 0 { stack.append((rightA0, rightA1, rightB0, rightB1)) }
+          if leftSize > 0 { stack.append((leftA0, leftA1, leftB0, leftB1)) }
+        }
         continue
       }
 
@@ -3188,32 +3793,38 @@ public enum DiffEngine {
     return merged(diffs)
   }
 
-  /// What a character is to the tokenizer, by the Unicode blocks that hold
-  /// it—no Unicode tables, which Embedded Swift does not carry: white space
-  /// (ASCII's, NBSP/NEL, Ogham space, General Punctuation and CJK spaces);
-  /// punctuation (ASCII's, Latin-1's, the General Punctuation, Supplemental
-  /// Punctuation, CJK Symbols and Punctuation, minus/small/fullwidth dashes,
-  /// and the mathematical white brackets ⟦⟧ blocks); every other character a word's.
+  /// What a character is to the tokenizer, backed by pinned Unicode 16.0.0
+  /// integer tables (Embedded Swift / WASM safe): white space (ASCII, NBSP,
+  /// NEL, Ogham space, General Punctuation and CJK spaces); punctuation
+  /// (printable non-word ASCII preserving `_` as a word character, common
+  /// mathematical/commercial signs `× ÷ ⁄ ⁒ −`, and all Unicode 16.0.0
+  /// `Pc`/`Pd`/`Pe`/`Pf`/`Pi`/`Po`/`Ps` scalars); every other scalar a word's.
   enum CharacterClass {
     case space, word, punctuation
 
     init(_ value: UInt32) {
+      if value < 0x80 {
+        switch value {
+        case 0x20, 0x09, 0x0A, 0x0B, 0x0C, 0x0D:
+          self = .space
+        // Letters, digits, and underscore.
+        case 0x30...0x39, 0x41...0x5A, 0x61...0x7A, 0x5F:
+          self = .word
+        case 0x21...0x7E:
+          self = .punctuation
+        default:
+          self = .word
+        }
+        return
+      }
       switch value {
-      case 0x20, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x85, 0xA0, 0x1680, 0x2000...0x200A, 0x2028, 0x2029,
-        0x202F, 0x205F, 0x3000:
+      case 0x85, 0xA0, 0x1680, 0x2000...0x200A, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000:
         self = .space
-      // Letters, digits, the underscore.
-      case 0x30...0x39, 0x41...0x5A, 0x61...0x7A, 0x5F: self = .word
-      case 0x21...0x7E: self = .punctuation
-      // Danda and double danda delimit Indic words and sentences.
-      case 0x0964, 0x0965: self = .punctuation
-      // Latin-1: ¡ « » ¿ § ¶ · and the rest of its punctuation and signs.
-      case 0xA1, 0xA7, 0xAB, 0xB6, 0xB7, 0xBB, 0xBF, 0xD7, 0xF7: self = .punctuation
-      // General Punctuation (dashes, quotes, ellipsis, primes…), its
-      // format characters (zero-width joiners) aside, plus minus & dash variants.
-      case 0x2010...0x2027, 0x2030...0x205E, 0x2212, 0xFE58, 0xFE63, 0xFF0D: self = .punctuation
-      case 0x2E00...0x2E7F, 0x3001...0x3003, 0x3008...0x3011, 0x3014...0x301F, 0x27E6...0x27EF: self = .punctuation
-      default: self = .word
+      // Non-punctuation mathematical/commercial signs tokenized standalone.
+      case 0xD7, 0xF7, 0x2044, 0x2052, 0x2212:
+        self = .punctuation
+      default:
+        self = UnicodeTables.isPunctuation(value) ? .punctuation : .word
       }
     }
 
@@ -3823,6 +4434,7 @@ public enum DiffEngine {
 
   private struct ParsedXMLAttribute {
     let name: Range<Int>
+    let equalsIndex: Int
     let quote: UInt8
     let value: Range<Int>
   }
@@ -3868,6 +4480,7 @@ public enum DiffEngine {
       i = attrNameEnd
       while i < bodyEnd && isXMLSpace(bytes[i]) { i += 1 }
       guard i < bodyEnd && bytes[i] == 0x3D else { return nil }  // '='
+      let equalsIndex = i
       i += 1
       while i < bodyEnd && isXMLSpace(bytes[i]) { i += 1 }
       guard i < bodyEnd && (bytes[i] == 0x22 || bytes[i] == 0x27) else { return nil }
@@ -3878,42 +4491,261 @@ public enum DiffEngine {
       guard i < bodyEnd && bytes[i] == quote else { return nil }
       let valEnd = i
       i += 1
-      attributes.append(ParsedXMLAttribute(name: attrName, quote: quote, value: valStart..<valEnd))
+      attributes.append(
+        ParsedXMLAttribute(
+          name: attrName, equalsIndex: equalsIndex, quote: quote, value: valStart..<valEnd))
     }
     return ParsedXMLStartTag(selfClosing: selfClosing, name: nameRange, attributes: attributes)
   }
 
-  private static func xmlAtomicTokensSpacingEqual(
-    _ a: [UInt8], _ aStart: Int, _ aEnd: Int,
-    _ b: [UInt8], _ bStart: Int, _ bEnd: Int
-  ) -> Bool {
-    if a[aStart..<aEnd].elementsEqual(b[bStart..<bEnd]) { return true }
-    if let endA = parseXMLEndTagName(in: a, from: aStart, to: aEnd),
-      let endB = parseXMLEndTagName(in: b, from: bStart, to: bEnd)
-    {
-      return a[endA].elementsEqual(b[endB])
+  private enum MarkupSpanKind: Equatable {
+    case text
+    case tagSpace
+    case startTagName
+    case endTagName
+    case attrName
+    case attrEquals
+    case attrValue
+    case tagClose
+    case selfClose
+    case entity
+    case opaque
+  }
+
+  private struct MarkupSpan {
+    let start: Int
+    let end: Int
+    let kind: MarkupSpanKind
+  }
+
+  /// True when an incomplete `<...` extending to EOF opens a comment, CDATA,
+  /// processing instruction, declaration, or a tag with an unclosed attribute
+  /// quote—none of which may collapse internal whitespace.
+  private static func isUnclosedOpaqueMarkup(_ bytes: [UInt8], at start: Int) -> Bool {
+    let n = bytes.count
+    guard start + 1 < n else { return false }
+    let second = bytes[start + 1]
+    if second == 0x21 || second == 0x3F { return true }
+    guard isValidTagStart(bytes, at: start) else { return false }
+    var quote: UInt8 = 0
+    var i = start + 1
+    while i < n {
+      let b = bytes[i]
+      if quote != 0 {
+        if b == quote { quote = 0 }
+      } else if b == 0x22 || b == 0x27 {
+        quote = b
+      } else if b == 0x3C {
+        return false
+      }
+      i += 1
     }
-    if let tagA = parseXMLStartTag(in: a, from: aStart, to: aEnd),
-      let tagB = parseXMLStartTag(in: b, from: bStart, to: bEnd)
-    {
-      guard tagA.selfClosing == tagB.selfClosing,
-        a[tagA.name].elementsEqual(b[tagB.name]),
-        tagA.attributes.count == tagB.attributes.count
-      else { return false }
+    return quote != 0
+  }
+
+  /// Partitions a complete XML byte buffer into sorted, non-overlapping lexical
+  /// spans in O(N) time, preserving quoted-attribute, comment, CDATA, PI, and
+  /// declaration state across line boundaries.
+  private static func buildMarkupSpans(in bytes: [UInt8]) -> [MarkupSpan] {
+    var spans: [MarkupSpan] = []
+    let n = bytes.count
+    guard n > 0 else { return spans }
+
+    func appendSpan(_ start: Int, _ end: Int, _ kind: MarkupSpanKind) {
+      guard start < end else { return }
+      if let last = spans.last, last.kind == kind, last.end == start,
+        kind == .text || kind == .tagSpace
+      {
+        spans[spans.count - 1] = MarkupSpan(start: last.start, end: end, kind: kind)
+      } else {
+        spans.append(MarkupSpan(start: start, end: end, kind: kind))
+      }
+    }
+
+    func emitAtomic(_ start: Int, _ end: Int) {
+      guard start < end else { return }
+      if bytes[start] == 0x26 {
+        appendSpan(start, end, .entity)
+        return
+      }
+      if let nameRange = parseXMLEndTagName(in: bytes, from: start, to: end) {
+        appendSpan(start, nameRange.upperBound, .endTagName)
+        appendSpan(nameRange.upperBound, end - 1, .tagSpace)
+        appendSpan(end - 1, end, .tagClose)
+        return
+      }
+      if let tag = parseXMLStartTag(in: bytes, from: start, to: end) {
+        appendSpan(start, tag.name.upperBound, .startTagName)
+        var cursor = tag.name.upperBound
+        for attr in tag.attributes {
+          appendSpan(cursor, attr.name.lowerBound, .tagSpace)
+          appendSpan(attr.name.lowerBound, attr.name.upperBound, .attrName)
+          appendSpan(attr.name.upperBound, attr.equalsIndex, .tagSpace)
+          appendSpan(attr.equalsIndex, attr.equalsIndex + 1, .attrEquals)
+          let quotedStart = attr.value.lowerBound - 1
+          let quotedEnd = attr.value.upperBound + 1
+          appendSpan(attr.equalsIndex + 1, quotedStart, .tagSpace)
+          appendSpan(quotedStart, quotedEnd, .attrValue)
+          cursor = quotedEnd
+        }
+        let closeStart = tag.selfClosing ? (end - 2) : (end - 1)
+        appendSpan(cursor, closeStart, .tagSpace)
+        appendSpan(closeStart, end, tag.selfClosing ? .selfClose : .tagClose)
+        return
+      }
+      appendSpan(start, end, .opaque)
+    }
+
+    var textStart = 0
+    var i = 0
+    while i < n {
+      let b = bytes[i]
+      if b == 0x26, let refEnd = referenceEnd(bytes, at: i) {
+        appendSpan(textStart, i, .text)
+        appendSpan(i, refEnd, .entity)
+        textStart = refEnd
+        i = refEnd
+        continue
+      }
+      if b == 0x3C {
+        let tag = tagEnd(bytes, at: i)
+        if tag.complete {
+          appendSpan(textStart, i, .text)
+          emitAtomic(i, tag.end)
+          textStart = tag.end
+          i = tag.end
+          continue
+        }
+        if tag.end == n && isUnclosedOpaqueMarkup(bytes, at: i) {
+          appendSpan(textStart, i, .text)
+          appendSpan(i, n, .opaque)
+          textStart = n
+          i = n
+          continue
+        }
+        var j = i + 1
+        while j < tag.end {
+          if bytes[j] == 0x26, let refEnd = referenceEnd(bytes, at: j) {
+            appendSpan(textStart, j, .text)
+            appendSpan(j, refEnd, .entity)
+            textStart = refEnd
+            j = refEnd
+            continue
+          }
+          j += 1
+        }
+        i = tag.end > j ? tag.end : j
+        continue
+      }
+      i += 1
+    }
+    appendSpan(textStart, n, .text)
+    return spans
+  }
+
+  /// Immutable document-level XML lexical index supporting O(log S + K)
+  /// spacing-equality queries over arbitrary line or multi-line hunk ranges.
+  private struct MarkupLexicon {
+    let bytes: [UInt8]
+    let spans: [MarkupSpan]
+
+    init(_ bytes: [UInt8]) {
+      self.bytes = bytes
+      self.spans = DiffEngine.buildMarkupSpans(in: bytes)
+    }
+
+    private func firstSpanEndingAfter(_ pos: Int) -> Int {
+      var lo = 0
+      var hi = spans.count
+      while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        if spans[mid].end <= pos {
+          lo = mid + 1
+        } else {
+          hi = mid
+        }
+      }
+      return lo
+    }
+
+    private func contextKind(for range: Range<Int>) -> MarkupSpanKind {
+      guard !spans.isEmpty else { return .text }
+      if range.isEmpty {
+        let pos = range.lowerBound
+        let idx = firstSpanEndingAfter(pos)
+        if idx < spans.count {
+          let span = spans[idx]
+          if span.start < pos && pos < span.end {
+            return span.kind
+          }
+        }
+        return .text
+      }
+      let idx = firstSpanEndingAfter(range.lowerBound)
+      if idx < spans.count && spans[idx].start < range.upperBound {
+        return spans[idx].kind
+      }
+      return .text
+    }
+
+    private func clippedSignificantSpans(in range: Range<Int>) -> [MarkupSpan] {
+      var out: [MarkupSpan] = []
+      if range.isEmpty {
+        let ctx = contextKind(for: range)
+        if ctx == .attrValue || ctx == .opaque || ctx == .entity {
+          out.append(MarkupSpan(start: range.lowerBound, end: range.upperBound, kind: ctx))
+        }
+        return out
+      }
+      var idx = firstSpanEndingAfter(range.lowerBound)
+      while idx < spans.count && spans[idx].start < range.upperBound {
+        let span = spans[idx]
+        let s = span.start > range.lowerBound ? span.start : range.lowerBound
+        let e = span.end < range.upperBound ? span.end : range.upperBound
+        if s < e {
+          switch span.kind {
+          case .tagSpace:
+            break
+          case .text:
+            if !DiffEngine.isWhitespaceOnlySpan(bytes, from: s, to: e) {
+              out.append(MarkupSpan(start: s, end: e, kind: .text))
+            }
+          default:
+            out.append(MarkupSpan(start: s, end: e, kind: span.kind))
+          }
+        }
+        idx += 1
+      }
+      return out
+    }
+
+    static func spacingEqual(
+      _ a: MarkupLexicon, _ rangeA: Range<Int>,
+      _ b: MarkupLexicon, _ rangeB: Range<Int>
+    ) -> Bool {
+      let spansA = a.clippedSignificantSpans(in: rangeA)
+      let spansB = b.clippedSignificantSpans(in: rangeB)
+      guard spansA.count == spansB.count else { return false }
+      if spansA.isEmpty {
+        return a.contextKind(for: rangeA) == b.contextKind(for: rangeB)
+      }
       var idx = 0
-      while idx < tagA.attributes.count {
-        let attrA = tagA.attributes[idx]
-        let attrB = tagB.attributes[idx]
-        guard attrA.quote == attrB.quote,
-          a[attrA.name].elementsEqual(b[attrB.name]),
-          a[attrA.value].elementsEqual(b[attrB.value])
-        else { return false }
+      while idx < spansA.count {
+        let sA = spansA[idx]
+        let sB = spansB[idx]
+        guard sA.kind == sB.kind else { return false }
+        if sA.kind == .text {
+          let textA = String(decoding: a.bytes[sA.start..<sA.end], as: UTF8.self)
+          let textB = String(decoding: b.bytes[sB.start..<sB.end], as: UTF8.self)
+          guard DiffEngine.withoutSpacesEqual(textA, textB) else { return false }
+        } else {
+          guard DiffEngine.sliceEquals(a.bytes, sA.start, sA.end, b.bytes, sB.start, sB.end)
+          else { return false }
+        }
         idx += 1
       }
       return true
     }
-    // Comments, CDATA, declarations, PIs, and entity references require exact byte equality.
-    return false
   }
 
   private static func isWhitespaceOnlySpan(_ bytes: [UInt8], from start: Int, to end: Int) -> Bool {
@@ -3939,37 +4771,9 @@ public enum DiffEngine {
     guard withoutSpacesEqual(a, b) else { return false }
     let bytesA = Array(a.utf8)
     let bytesB = Array(b.utf8)
-    var spansA: [(start: Int, end: Int, atomic: Bool)] = []
-    var spansB: [(start: Int, end: Int, atomic: Bool)] = []
-    scanMarkup(in: bytesA, tags: true) { start, end, atomic in
-      if atomic || !isWhitespaceOnlySpan(bytesA, from: start, to: end) {
-        spansA.append((start, end, atomic))
-      }
-      return true
-    }
-    scanMarkup(in: bytesB, tags: true) { start, end, atomic in
-      if atomic || !isWhitespaceOnlySpan(bytesB, from: start, to: end) {
-        spansB.append((start, end, atomic))
-      }
-      return true
-    }
-    guard spansA.count == spansB.count else { return false }
-    var idx = 0
-    while idx < spansA.count {
-      let sA = spansA[idx]
-      let sB = spansB[idx]
-      guard sA.atomic == sB.atomic else { return false }
-      if sA.atomic {
-        guard xmlAtomicTokensSpacingEqual(bytesA, sA.start, sA.end, bytesB, sB.start, sB.end)
-        else { return false }
-      } else {
-        let textA = String(decoding: bytesA[sA.start..<sA.end], as: UTF8.self)
-        let textB = String(decoding: bytesB[sB.start..<sB.end], as: UTF8.self)
-        guard withoutSpacesEqual(textA, textB) else { return false }
-      }
-      idx += 1
-    }
-    return true
+    let lexA = MarkupLexicon(bytesA)
+    let lexB = MarkupLexicon(bytesB)
+    return MarkupLexicon.spacingEqual(lexA, 0..<bytesA.count, lexB, 0..<bytesB.count)
   }
 
   private static func skeletonEqual(_ a: String, _ b: String) -> Bool {

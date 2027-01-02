@@ -81,6 +81,117 @@ struct DiffMarkupSpacingAndCanonicalAlignmentTests {
     #expect(line1New?.notes == [.spacing])
   }
 
+  @Test func multilineAttributeValueWhitespaceChangesAreNotSpacing() {
+    let nonSpacingDocs: [(String, String)] = [
+      // First line changes space inside a double-quoted multiline attribute while closing line is unchanged.
+      ("<w n=\"a b\nc\"/>", "<w n=\"ab\nc\"/>"),
+      ("<w n=\"a b\nc\"/>", "<w n=\"a  b\nc\"/>"),
+      // Single-quoted multiline attribute.
+      ("<w n='a b\nc'/>", "<w n='ab\nc'/>"),
+      // Middle line inside a multiline attribute value.
+      ("<w n=\"start\na b\nend\"/>", "<w n=\"start\nab\nend\"/>"),
+      // Closing line inside a multiline attribute value (space change before closing quote).
+      ("<w n=\"start\na b\"/>", "<w n=\"start\nab\"/>"),
+      ("<w n=\"start\na b\"/>", "<w n=\"start\na b \"/>"),
+      // Line-break reflow inside a multiline attribute value.
+      ("<w n=\"a\nb c\"/>", "<w n=\"a\nb\nc\"/>"),
+      // Attribute value containing `>` spanning lines.
+      ("<w n=\"a > b\nc\"/>", "<w n=\"a >b\nc\"/>"),
+      // Element/attribute name boundary shift on a multiline tag with an unchanged second line.
+      ("<a bc=\"x\"\n   d=\"y\"/>", "<ab c=\"x\"\n   d=\"y\"/>"),
+      // Pairwise path alongside an unrelated change on a following line.
+      ("<w n=\"alpha\na b\"/>", "<w n=\"beta\na  b\"/>"),
+    ]
+    for (old, new) in nonSpacingDocs {
+      let lines = DiffEngine.lines(old: old, new: new, markup: true)
+      #expect(lines.allSatisfy { !$0.hasNote(.spacing) }, "Unexpected .spacing for \(old) vs \(new)")
+      #expect(lines.allSatisfy { !$0.breakChanged }, "Unexpected reflow for \(old) vs \(new)")
+    }
+  }
+
+  @Test func multilineCommentsCDATAAndPIWhitespaceChangesAreNotSpacing() {
+    let nonSpacingDocs: [(String, String)] = [
+      // Multiline XML comments: middle, opening, closing, reflow, and tag-like text inside comment.
+      ("<!--\na b\n-->", "<!--\nab\n-->"),
+      ("<!-- a b\nc -->", "<!-- ab\nc -->"),
+      ("<!--\na b -->", "<!--\nab -->"),
+      ("<!--\na b\n-->", "<!--\na\nb\n-->"),
+      ("<!--\n<w a=\"1\" b=\"2\"/>\n-->", "<!--\n<w a=\"1\"  b=\"2\"/>\n-->"),
+      // Multiline CDATA sections: middle, opening, closing, reflow, and tag-like text inside CDATA.
+      ("<![CDATA[\na b\n]]>", "<![CDATA[\nab\n]]>"),
+      ("<![CDATA[a b\nc]]>", "<![CDATA[ab\nc]]>"),
+      ("<![CDATA[\na b]]>", "<![CDATA[\nab]]>"),
+      ("<![CDATA[\na b\n]]>", "<![CDATA[\na\nb\n]]>"),
+      ("<![CDATA[\n<w a=\"1\" b=\"2\"/>\n]]>", "<![CDATA[\n<w a=\"1\"  b=\"2\"/>\n]]>"),
+      // Multiline processing instruction.
+      ("<?pi\na b\n?>", "<?pi\nab\n?>"),
+    ]
+    for (old, new) in nonSpacingDocs {
+      let lines = DiffEngine.lines(old: old, new: new, markup: true)
+      #expect(lines.allSatisfy { !$0.hasNote(.spacing) }, "Unexpected .spacing for \(old) vs \(new)")
+      #expect(lines.allSatisfy { !$0.breakChanged }, "Unexpected reflow for \(old) vs \(new)")
+    }
+
+    // Spacing outside the closing delimiter of a multiline comment or CDATA remains `.spacing`.
+    for (old, new) in [
+      ("<!--\nnote --> a b", "<!--\nnote --> a  b"),
+      ("<![CDATA[\ndata]]> a b", "<![CDATA[\ndata]]> a  b"),
+    ] {
+      let lines = DiffEngine.lines(old: old, new: new, markup: true)
+      let changed = lines.filter(\.isChange)
+      #expect(changed.count == 2)
+      #expect(changed.allSatisfy { $0.notes == [.spacing] })
+    }
+  }
+
+  @Test func multilineTagAttributeSyntaxWhitespaceStillClassifiesAsSpacing() {
+    // Whitespace between attributes on an interior line of a multiline tag.
+    let betweenAttrs = DiffEngine.lines(
+      old: "<w\n  a=\"1\" b=\"2\"\n/>",
+      new: "<w\n  a=\"1\"  b=\"2\"\n/>",
+      markup: true
+    )
+    let betweenChanged = betweenAttrs.filter(\.isChange)
+    #expect(betweenChanged.count == 2)
+    #expect(betweenChanged.allSatisfy { $0.notes == [.spacing] })
+
+    // Reflowing attributes across lines inside a multiline tag.
+    let reflowAttrs = DiffEngine.lines(
+      old: "<w\n  a=\"1\" b=\"2\"\n/>",
+      new: "<w\n  a=\"1\"\n  b=\"2\"\n/>",
+      markup: true
+    )
+    let reflowChanged = reflowAttrs.filter(\.isChange)
+    #expect(reflowChanged.count == 3)
+    #expect(reflowChanged.allSatisfy { $0.notes == [.spacing] })
+    #expect(reflowChanged.contains { $0.kind == .inserted && $0.breakChanged })
+
+    // Whitespace after the closing quote of a multiline attribute value before `/>`.
+    let afterQuote = DiffEngine.lines(
+      old: "<w n=\"start\na b\"/>",
+      new: "<w n=\"start\na b\" />",
+      markup: true
+    )
+    let afterQuoteChanged = afterQuote.filter(\.isChange)
+    #expect(afterQuoteChanged.count == 2)
+    #expect(afterQuoteChanged.allSatisfy { $0.notes == [.spacing] })
+
+    // Line 1 changes inter-attribute spacing while line 2 changes inside a multiline attribute value.
+    let mixed = DiffEngine.lines(
+      old: "<w a=\"1\"\n   n=\"x y\nz\"/>",
+      new: "<w  a=\"1\"\n   n=\"xy\nz\"/>",
+      markup: true
+    )
+    let mixedLine1Old = mixed.first { $0.kind == .removed && $0.oldNumber == 1 }
+    let mixedLine1New = mixed.first { $0.kind == .inserted && $0.newNumber == 1 }
+    let mixedLine2Old = mixed.first { $0.kind == .removed && $0.oldNumber == 2 }
+    let mixedLine2New = mixed.first { $0.kind == .inserted && $0.newNumber == 2 }
+    #expect(mixedLine1Old?.notes == [.spacing])
+    #expect(mixedLine1New?.notes == [.spacing])
+    #expect(mixedLine2Old?.hasNote(.spacing) == false)
+    #expect(mixedLine2New?.hasNote(.spacing) == false)
+  }
+
   // MARK: - Contiguous same-style Unicode normalization across rendered-token boundaries
 
   @Test func combiningMarksSpanningIdenticallyStyledTokensClassifyAsLookalike() {
